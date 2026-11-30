@@ -52,6 +52,13 @@ CONSENSUS_MINIMUM = 2
 SAME_PERSON_COOLDOWN = timedelta(seconds=int(os.getenv("AURA_SAME_PERSON_COOLDOWN_SECONDS", "900")))
 REVIEW_COOLDOWN = timedelta(minutes=2)
 EXERCISE_ABANDON_WINDOW = timedelta(minutes=10)
+# KAN-241: los ejercicios atrasados no se acumulan ni se preguntan en cadena.
+EXERCISE_LATE_GRACE = timedelta(hours=2)
+EXERCISE_MIN_SPACING = timedelta(minutes=20)
+EXERCISE_RESCHEDULE_STEP = timedelta(minutes=30)
+# KAN-241: un aviso sin hablar caduca; no se reproduce al reconectar.
+VOICE_REMINDER_MAX_AGE = timedelta(hours=2)
+EXERCISE_DELIVERY_MAX_AGE = timedelta(hours=24)
 STATS_INSIGHT_TTL = timedelta(minutes=10)
 EMERGENCY_ALERT_COOLDOWN = timedelta(seconds=int(os.getenv("AURA_EMERGENCY_ALERT_COOLDOWN_SECONDS", "120")))
 REVIEW_IMAGE_TTL = timedelta(hours=24)
@@ -815,7 +822,8 @@ def build_alert_message(
     if alert.context and alert.context.strip() != alert.spoken_message.strip():
         parts.append(f"Qué ha pasado: {alert.context.strip()}")
     parts.append(alert.spoken_message)
-    return " ".join(part for part in parts if part).strip() + location
+    return (" ".join(part for part in parts if part).strip() + location
+            + health_vitals_note()).strip()
 
 
 def prefer_location(new: LocationPoint, current: Optional[LocationPoint]) -> bool:
@@ -1224,8 +1232,8 @@ def _template_body(alert: EmergencyAlertCreate, location: str, home_note: str) -
         if context and context != alert.spoken_message.strip():
             parts.append(f"Qué ha pasado: {context}")
     parts.append(alert.spoken_message)
-    body = " ".join(part for part in parts if part) + location + home_note
-    return body[:1000]
+    body = (" ".join(part for part in parts if part) + location + home_note)[:900]
+    return (body + health_vitals_note())[:1000]
 
 
 class NoopAlertProvider:
@@ -2105,20 +2113,34 @@ class InMemoryRepository:
 
     def enqueue_voice_reminder(self, event_id: UUID, message: str, kind: str = "reminder") -> None:
         with self.lock:
-            self.event_db.execute(
-                "INSERT INTO voice_reminders(id, event_id, message, created_at, spoken_at, kind) "
-                "VALUES (?, ?, ?, ?, NULL, ?)",
-                (str(uuid4()), str(event_id), message, now().isoformat(), kind),
-            )
+            # KAN-241: no se acumulan duplicados sin hablar del mismo aviso.
+            existing = self.event_db.execute(
+                "SELECT id FROM voice_reminders WHERE spoken_at IS NULL AND kind = ? AND message = ?",
+                (kind, message),
+            ).fetchone()
+            if existing:
+                self.event_db.execute(
+                    "UPDATE voice_reminders SET created_at = ? WHERE id = ?",
+                    (now().isoformat(), existing[0]),
+                )
+            else:
+                self.event_db.execute(
+                    "INSERT INTO voice_reminders(id, event_id, message, created_at, spoken_at, kind) "
+                    "VALUES (?, ?, ?, ?, NULL, ?)",
+                    (str(uuid4()), str(event_id), message, now().isoformat(), kind),
+                )
             self.event_db.commit()
 
     def _pending_voice_reminder_rows(self, limit: int) -> list:
         reference = now().isoformat()
+        # KAN-241: un aviso viejo ya no tiene sentido (p. ej. medicacion de ayer).
+        cutoff = (now() - VOICE_REMINDER_MAX_AGE).isoformat()
         return self.event_db.execute(
             "SELECT id, event_id, message, created_at, kind FROM voice_reminders "
             "WHERE spoken_at IS NULL AND (claimed_until IS NULL OR claimed_until <= ?) "
+            "AND created_at >= ? "
             "ORDER BY created_at ASC LIMIT ?",
-            (reference, limit),
+            (reference, cutoff, limit),
         ).fetchall()
 
     def _mark_voice_reminders_delivered(self, ids: list[str]) -> int:
@@ -2209,6 +2231,31 @@ class InMemoryRepository:
                 "SELECT DISTINCT event_id FROM voice_reminders WHERE spoken_at IS NULL"
             ).fetchall()
         return {str(row[0]) for row in rows}
+
+    def last_voice_reminder_at(self, kind: str) -> Optional[datetime]:
+        """KAN-241: ultimo aviso encolado de un tipo, para espaciar ejercicios."""
+        with self.lock:
+            row = self.event_db.execute(
+                "SELECT MAX(created_at) FROM voice_reminders WHERE kind = ?", (kind,)
+            ).fetchone()
+        value = row[0] if row else None
+        if not value:
+            return None
+        try:
+            return datetime.fromisoformat(value)
+        except (TypeError, ValueError):
+            return None
+
+    def purge_stale_exercise_reminders(self, cutoff: datetime) -> int:
+        """KAN-241: descarta ejercicios en cola demasiado antiguos (no se acumulan al despertar)."""
+        with self.lock:
+            cursor = self.event_db.execute(
+                "DELETE FROM voice_reminders WHERE kind = 'exercise' AND spoken_at IS NULL "
+                "AND created_at < ?",
+                (cutoff.isoformat(),),
+            )
+            self.event_db.commit()
+            return cursor.rowcount
 
     def retry_voice_reminder(self, event_id: UUID) -> bool:
         """KAN-169: si la entrega fallo (WS caido), devolver el recordatorio a la cola."""
@@ -2307,6 +2354,27 @@ class InMemoryRepository:
                 "DELETE FROM configuration WHERE key='last_device_location'"
             )
             self.event_db.commit()
+
+    def save_health_vitals(self, payload: dict) -> None:
+        """KAN-247: ultimas constantes del reloj para incluirlas en los avisos de WhatsApp."""
+        with self.lock:
+            self.event_db.execute(
+                "INSERT OR REPLACE INTO configuration(key, value_json) VALUES('last_health_vitals', ?)",
+                (json.dumps(payload, ensure_ascii=False),),
+            )
+            self.event_db.commit()
+
+    def get_health_vitals(self) -> Optional[dict]:
+        row = self.event_db.execute(
+            "SELECT value_json FROM configuration WHERE key='last_health_vitals'"
+        ).fetchone()
+        if not row:
+            return None
+        try:
+            data = json.loads(row[0])
+        except (TypeError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
 
     def save_memories(self) -> None:
         with self.lock:
@@ -3035,7 +3103,11 @@ def decide(candidates: list[FaceCandidate]) -> tuple[Optional[UUID], Optional[fl
 
 @app.get("/", include_in_schema=False)
 def caregiver_portal() -> FileResponse:
-    return FileResponse(web_dir / "index.html")
+    # KAN-247: el documento del portal no se cachea; asi las secciones nuevas llegan al instante.
+    return FileResponse(
+        web_dir / "index.html",
+        headers={"Cache-Control": "no-store, max-age=0"},
+    )
 
 
 downloads_dir = web_dir.parent / "downloads"
@@ -3746,6 +3818,114 @@ def recent_device_location(max_age: timedelta = timedelta(minutes=10)) -> Option
     if stored is None or now() - stored > max_age:
         return None
     return location
+
+
+class HealthVitalsSubmission(BaseModel):
+    """KAN-247: constantes que la app Faro envia desde Health Connect (reloj DM56)."""
+    heart_rate_bpm: Optional[int] = Field(default=None, ge=20, le=250)
+    oxygen_percent: Optional[float] = Field(default=None, ge=50, le=100)
+    steps_today: Optional[int] = Field(default=None, ge=0, le=200000)
+    measured_at: Optional[datetime] = None
+    source: str = Field(default="watch", max_length=40)
+
+
+_LAST_HEALTH_VITALS: dict = {}
+
+
+def stored_health_vitals() -> Optional[dict]:
+    if not _LAST_HEALTH_VITALS:
+        persisted = repository.get_health_vitals()
+        if persisted:
+            _LAST_HEALTH_VITALS.update(persisted)
+    if not _LAST_HEALTH_VITALS:
+        return None
+    data = dict(_LAST_HEALTH_VITALS)
+    data["measured_at"] = _parse_location_datetime(data.get("measured_at"))
+    data["stored_at"] = _parse_location_datetime(data.get("stored_at"))
+    return data
+
+
+def remember_health_vitals(submission: HealthVitalsSubmission) -> dict:
+    stored_at = now()
+    measured_at = _parse_location_datetime(submission.measured_at) or stored_at
+    if measured_at > stored_at + timedelta(minutes=5):
+        measured_at = stored_at
+    payload = {
+        "heart_rate_bpm": submission.heart_rate_bpm,
+        "oxygen_percent": submission.oxygen_percent,
+        "steps_today": submission.steps_today,
+        "source": submission.source,
+    }
+    persisted = {
+        **payload,
+        "measured_at": measured_at.isoformat(),
+        "stored_at": stored_at.isoformat(),
+    }
+    _LAST_HEALTH_VITALS.clear()
+    _LAST_HEALTH_VITALS.update({
+        **payload, "measured_at": measured_at, "stored_at": stored_at,
+    })
+    try:
+        repository.save_health_vitals(persisted)
+    except Exception as error:
+        print(f"Health vitals not persisted: {error}", flush=True)
+    return {"success": True, **persisted}
+
+
+def health_vitals_note() -> str:
+    """Frase lista para anadir a los avisos: pulso y oxigenacion con su antiguedad."""
+    data = stored_health_vitals()
+    if not data:
+        return ""
+    measured = data.get("measured_at") or data.get("stored_at")
+    if measured is None:
+        return ""
+    age_minutes = int(max(0.0, (now() - measured).total_seconds() // 60))
+    parts: list[str] = []
+    if data.get("heart_rate_bpm") is not None:
+        parts.append(f"pulso {int(data['heart_rate_bpm'])} lpm")
+    if data.get("oxygen_percent") is not None:
+        oxygen = data["oxygen_percent"]
+        parts.append(f"oxígeno {oxygen:.1f}".rstrip("0").rstrip(".") + " %")
+    if not parts:
+        return ""
+    if age_minutes <= 0:
+        age_text = "medidas ahora mismo"
+    elif age_minutes == 1:
+        age_text = "medidas hace 1 min"
+    else:
+        age_text = f"medidas hace {age_minutes} min"
+    return f" Constantes del reloj: {', '.join(parts)} ({age_text})."
+
+
+@app.post("/v1/health/vitals")
+def update_health_vitals(
+    request: HealthVitalsSubmission,
+    authorization: Optional[str] = Header(default=None),
+) -> dict:
+    require_auth(authorization)
+    saved = remember_health_vitals(request)
+    return {**saved, "age_minutes": 0, "note": health_vitals_note().strip()}
+
+
+@app.get("/v1/health/vitals")
+def get_health_vitals(authorization: Optional[str] = Header(default=None)) -> dict:
+    require_auth(authorization)
+    data = stored_health_vitals()
+    if not data:
+        return {"available": False, "note": ""}
+    measured = data.get("measured_at") or data.get("stored_at")
+    age_minutes = int(max(0.0, (now() - measured).total_seconds() // 60)) if measured else None
+    return {
+        "available": True,
+        "heart_rate_bpm": data.get("heart_rate_bpm"),
+        "oxygen_percent": data.get("oxygen_percent"),
+        "steps_today": data.get("steps_today"),
+        "source": data.get("source"),
+        "measured_at": measured.isoformat() if measured else None,
+        "age_minutes": age_minutes,
+        "note": health_vitals_note().strip(),
+    }
 
 
 def resolve_alert_location(alert: EmergencyAlertCreate) -> EmergencyAlertCreate:
@@ -4866,16 +5046,17 @@ def camera_watch_record(result: dict) -> None:
 
 def camera_hazard_kind(verdict: str) -> str:
     upper = verdict.upper()
-    if any(word in upper for word in ("CAID", "CAÍD", "SUELO", "GOLPE", "TUMBAD", "DESMAY")):
-        # KAN-208: una persona en el suelo manda sobre otros objetos de la escena.
+    # KAN-240: la caida manda (KAN-208) pero solo con palabras de caida reales: "suelo" a secas
+    # (p. ej. "cristales por el suelo") ya no se confunde con una persona caida.
+    if any(word in upper for word in ("CAID", "CAÍD", "GOLPE", "TUMBAD", "DESMAY")):
         return "dangerous_impact"
-    if "FUEGO" in upper or "HUMO" in upper or "INCENDIO" in upper:
-        return "smoke_or_fire"
     if "CRISTAL" in upper or "VIDRIO" in upper:
         return "broken_glass"
-    if "PUERTA" in upper:
+    if "FUEGO" in upper or "HUMO" in upper or "INCENDIO" in upper:
+        return "smoke_or_fire"
+    if "PUERTA" in upper and ("ABIERT" in upper or "ENTREABIERT" in upper):
         return "door_open"
-    if "AGUA" in upper:
+    if "AGUA" in upper and ("CORRIENDO" in upper or "FUGA" in upper or "CHARCO" in upper):
         return "water_running"
     return "dangerous_impact"
 
@@ -5039,6 +5220,13 @@ def evaluate_camera_intruder(
     image: bytes, description: Optional[str], dry_run: bool = False,
 ) -> dict:
     """KAN-228: avisa si la camara ve de forma repetida a alguien que no esta entre las personas conocidas."""
+    # KAN-241: un retrato/cuadro/poster no es un intruso (falso positivo detectado en pruebas).
+    lowered = (description or "").lower()
+    if any(
+        word in lowered
+        for word in ("retrato", "enmarcad", "marco", "cuadro", "pintura", "póster", "poster", "estatua", "maniquí", "maniqui")
+    ):
+        return {"status": "not_live", "alert": False}
     try:
         candidates = face_provider.search(image)
     except NoFaceDetectedError:
@@ -6054,13 +6242,61 @@ def execute_family_tool(name: str, arguments: str) -> dict:
     return {"status": "error", "detail": "unknown tool"}
 
 
+def _family_chat_fallback(system: str, user_text: str, language: str) -> Optional[str]:
+    """KAN-243: el chat familiar sigue funcionando sin OpenAI (DeepSeek y luego Gemini)."""
+    deepseek = os.getenv("DEEPSEEK_API_KEY")
+    if deepseek:
+        try:
+            payload = json.dumps({
+                "model": os.getenv("DEEPSEEK_MODEL", "deepseek-chat"),
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user_text},
+                ],
+                "max_tokens": 400,
+                "temperature": 0.3,
+            }).encode("utf-8")
+            request = urllib.request.Request(
+                os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com").rstrip("/") + "/chat/completions",
+                data=payload, method="POST",
+                headers={"Authorization": f"Bearer {deepseek}", "Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(request, timeout=40) as response:
+                data = json.loads(response.read())
+            content = (data["choices"][0]["message"].get("content") or "").strip()
+            if content:
+                return content
+        except Exception as error:  # noqa: BLE001
+            logging.getLogger("aura.family").warning("DeepSeek chat fallo: %s", error)
+    gemini = os.getenv("GEMINI_API_KEY")
+    if gemini:
+        try:
+            model = os.getenv("AURA_LLM_FALLBACK_MODEL", "gemini-flash-lite-latest")
+            payload = json.dumps({
+                "systemInstruction": {"parts": [{"text": system}]},
+                "contents": [{"role": "user", "parts": [{"text": user_text}]}],
+                "generationConfig": {"maxOutputTokens": 400, "temperature": 0.3},
+            }).encode("utf-8")
+            request = urllib.request.Request(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini}",
+                data=payload, method="POST", headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(request, timeout=40) as response:
+                data = json.loads(response.read())
+            parts = data["candidates"][0]["content"].get("parts") or []
+            content = "".join(str(part.get("text") or "") for part in parts).strip()
+            if content:
+                return content
+        except Exception as error:  # noqa: BLE001
+            logging.getLogger("aura.family").warning("Gemini chat fallo: %s", error)
+    return None
+
+
 def openai_family_answer(
     question: str, events: list[Event], language: str, day_label: str = "hoy",
     history: Optional[list[dict[str, str]]] = None,
 ) -> Optional[str]:
     api_key = os.getenv("AURA_OPENAI_API_KEY") or os.getenv("OPENAI_API_KEY")
-    if not api_key:
-        return None
     profile = repository.get_patient_profile()
     patient_name = profile.preferred_name if profile and profile.preferred_name else "el paciente"
     lines: list[str] = []
@@ -6099,6 +6335,24 @@ def openai_family_answer(
     ]
     if care_lines:
         context += "\n\nRed de cuidados (familiares y cuidadores):\n" + "\n".join(care_lines)
+    profile_lines: list[str] = []
+    if profile is not None:
+        try:
+            home = profile.home_address
+            if home is not None:
+                profile_lines.append(f"- Domicilio habitual: {home.label()}")
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        location, _tracking = active_alert_location()
+    except Exception:  # noqa: BLE001
+        location = None
+    if location is not None:
+        profile_lines.append(
+            f"- Última ubicación conocida: {location.latitude:.5f}, {location.longitude:.5f}"
+        )
+    if profile_lines:
+        context += "\n\nDatos del paciente:\n" + "\n".join(profile_lines)
     transcript = "\n".join(
         f"{'Familiar' if turn.get('role') == 'user' else 'Faro'}: {turn.get('content', '')}"
         for turn in (history or [])
@@ -6150,6 +6404,9 @@ def openai_family_answer(
         "- Si preguntan por los nombres de las personas conocidas, familiares o cuidadores, "
         "respóndelos usando «Personas conocidas» y «Red de cuidados»; no digas que no lo sabes si "
         "aparecen ahí.\n"
+        "- Si preguntan quién eres, preséntate como Faro, el asistente de Faro da Memoria.\n"
+        "- Si preguntan dónde está el paciente o dónde están, responde con el domicilio o la "
+        "última ubicación de «Datos del paciente».\n"
         "- No des consejos médicos ni alarmes sin motivo.\n"
         "- Sé coherente con los mensajes anteriores de esta conversación y no te repitas.\n"
         "- Si el familiar pide que se le avise ante algo concreto (o confirma con un 'sí' una "
@@ -6161,6 +6418,9 @@ def openai_family_answer(
     user_text = f"Mensaje del familiar: {question}"
     if transcript:
         user_text = f"Conversación previa:\n{transcript}\n\n{user_text}"
+    if not api_key:
+        # KAN-243: sin OpenAI se responde con DeepSeek/Gemini usando el mismo contexto.
+        return _family_chat_fallback(instructions, user_text, language)
     input_items: list[dict] = [{"role": "user", "content": [{"type": "input_text", "text": user_text}]}]
     text_answer: Optional[str] = None
     for _ in range(3):
@@ -7423,26 +7683,52 @@ def refresh_abandoned(reference: Optional[datetime] = None) -> int:
 def run_exercise_tick(reference: Optional[datetime] = None) -> int:
     reference = reference or now()
     ensure_daily_generic_exercises(reference)
-    queued_ids = repository.pending_voice_reminder_event_ids()
-    asked = 0
-    for exercise in list(repository.cognitive_exercises.values()):
-        if exercise.status != "pending" or exercise.scheduled_at is None:
-            continue
-        if exercise.scheduled_at > reference:
-            continue
-        if exercise.patient_answer is not None or exercise.abandoned:
-            continue
-        if exercise.asked_at is not None:
-            continue
-        if str(exercise.id) in queued_ids:
-            continue
-        repository.enqueue_voice_reminder(exercise.id, exercise.question, kind="exercise")
-        asked += 1
-    if asked:
+    refresh_abandoned(reference)
+    # KAN-241: se descarta la cola vieja y se redistribuye el atraso en el tiempo.
+    purged = repository.purge_stale_exercise_reminders(reference - EXERCISE_LATE_GRACE)
+    if purged:
         logging.getLogger("aura.exercises").info(
-            "ejercicios encolados para anunciar: %s (siguen pendientes hasta el ack)", asked
+            "ejercicios en cola descartados por antiguos: %s", purged
         )
-    return asked
+    queued_ids = repository.pending_voice_reminder_event_ids()
+    due = [
+        exercise
+        for exercise in repository.cognitive_exercises.values()
+        if exercise.status == "pending"
+        and exercise.scheduled_at is not None
+        and exercise.scheduled_at <= reference
+        and exercise.patient_answer is None
+        and not exercise.abandoned
+        and exercise.asked_at is None
+        and str(exercise.id) not in queued_ids
+    ]
+    due.sort(key=lambda item: item.scheduled_at)
+    deliverable = [
+        exercise
+        for exercise in due
+        if exercise.scheduled_at >= reference - EXERCISE_DELIVERY_MAX_AGE
+    ]
+    stale = [exercise for exercise in due if exercise not in deliverable]
+    for index, exercise in enumerate(stale + deliverable[1:], start=1):
+        # El resto del atraso se reparte cada 30 min para no preguntarlo en cadena.
+        slot = reference + EXERCISE_RESCHEDULE_STEP * index
+        repository.cognitive_exercises[exercise.id] = exercise.model_copy(
+            update={"scheduled_at": slot}
+        )
+    if stale or len(deliverable) > 1:
+        repository.save_cognitive_exercises()
+        logging.getLogger("aura.exercises").info(
+            "ejercicios atrasados redistribuidos en el tiempo: %s", len(stale) + len(deliverable[1:])
+        )
+    if not deliverable:
+        return 0
+    last_enqueued = repository.last_voice_reminder_at("exercise")
+    if last_enqueued is not None and reference - last_enqueued < EXERCISE_MIN_SPACING:
+        return 0
+    exercise = deliverable[0]
+    repository.enqueue_voice_reminder(exercise.id, exercise.question, kind="exercise")
+    logging.getLogger("aura.exercises").info("ejercicio encolado para anunciar: 1")
+    return 1
 
 
 @app.post("/v1/cognitive-exercises/tick")

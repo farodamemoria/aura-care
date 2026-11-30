@@ -333,16 +333,32 @@ Camaras locales (KAN-178):
 - `POST /v1/camera/capture` (solicita una captura) y `GET /v1/camera/capture` (el puente local la recoge).
 - `GET /v1/camera/patrol`, `PUT /v1/camera/patrol` y `GET /v1/camera/usage` (patrulla y presupuesto de IA).
 
+Constantes del reloj (KAN-247):
+
+- `POST /v1/health/vitals`: la app Faro publica pulso, oxígeno en sangre y pasos leídos de Health
+  Connect (reloj DM56 vía GloryFit Pro).
+- `GET /v1/health/vitals`: devuelve la última medición con su antigüedad y la frase lista para los
+  avisos. Los mensajes de WhatsApp (texto y plantilla `faro_emergency_alert`) añaden
+  «Constantes del reloj: pulso N lpm, oxígeno N % (medidas hace X min)».
+
+Autenticación del portal:
+
+- `GET /login` sirve el formulario y `POST /login` valida la contraseña maestra; `GET /logout`
+  cierra la sesión. Sin sesión, el documento y el resto de rutas del portal responden 401.
+
 ## 3. Portal Faro Familia (`aura-care/web`)
 
 - **Stack**: HTML5, CSS y JavaScript **vanilla** (sin framework ni build). PWA instalable mediante
   `web/assets/manifest.webmanifest` (`display: standalone`, idioma `es`) y **service worker**
-  (`web/assets/sw.js`, caché `faro-familia-v67`) con estrategia «red primero, caché de respaldo».
+  (`web/assets/sw.js`, caché `faro-familia-v69`) con estrategia «red primero, caché de respaldo».
 - **Estructura**: `web/index.html` (vistas), `web/assets/app.js` (lógica y llamadas a la API),
   y las hojas `web/assets/app.css` + `events.css` + `people.css` + `care.css` + `patient.css` +
   `family.css` + `agenda.css`.
-- **Vistas** (pestañas): Paciente, Personas conocidas, Por aclarar, Cuidados, Memoria, Ejercicios y Agenda.
+- **Vistas** (pestañas): Paciente, Salud, Personas conocidas, Por aclarar, Cuidados, Memoria, Ejercicios y Agenda.
   - Paciente: ficha propia (no se mezcla con familiares) y preparación de reconocimiento (5 fotos).
+  - Salud (KAN-247): pulso, oxígeno en sangre y pasos del reloj DM56 leídos por la app desde Health
+    Connect y publicados en `GET /v1/health/vitals`; muestra la hora y la antigüedad de la última
+    medición y se refresca cada minuto.
   - Personas conocidas: alta con consentimiento y 5 muestras; ficha y fotos visibles.
   - Por aclarar: identificación de desconocidos; nada se pronuncia hasta confirmarlo.
   - Cuidados: red de contactos con rol, prioridad y consentimiento de WhatsApp; vinculación de

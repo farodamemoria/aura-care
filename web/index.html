@@ -13,7 +13,7 @@
   <link rel="apple-touch-icon" href="/assets/icon-180.png">
   <link rel="icon" href="/assets/icon-192.png" sizes="192x192" type="image/png">
   <link rel="manifest" href="/assets/manifest.webmanifest">
-  <link rel="stylesheet" href="/assets/app.css?v=8">
+  <link rel="stylesheet" href="/assets/app.css?v=10">
   <link rel="stylesheet" href="/assets/events.css?v=3">
   <link rel="stylesheet" href="/assets/people.css?v=2">
   <link rel="stylesheet" href="/assets/care.css?v=2">
@@ -52,6 +52,7 @@
     </section>
     <nav class="tabs" aria-label="Secciones" role="tablist">
       <button id="tab-patient" class="tab active" role="tab" aria-selected="true" aria-controls="patient-view" data-view="patient-view">Paciente</button>
+ <button id="tab-health" class="tab" role="tab" aria-selected="false" aria-controls="health-view" data-view="health-view">Salud</button>
       <button id="tab-people" class="tab" role="tab" aria-selected="false" aria-controls="people-view" data-view="people-view">Personas conocidas</button>
       <button id="tab-reviews" class="tab" role="tab" aria-selected="false" aria-controls="reviews-view" data-view="reviews-view">Por aclarar <span id="review-badge" class="badge" hidden></span></button>
       <button id="tab-care" class="tab" role="tab" aria-selected="false" aria-controls="care-view" data-view="care-view">Cuidados <span id="care-badge" class="badge" hidden></span></button>
@@ -99,6 +100,20 @@
           <button class="primary">Guardar ficha del paciente</button>
         </form>
         <p id="patient-status" class="status-line" role="status">Ficha pendiente.</p>
+      </article>
+    </section>
+    <section id="health-view" class="view" role="tabpanel" aria-labelledby="tab-health" tabindex="-1">
+      <div class="section-heading"><div><span class="kicker">Signos vitales</span><h2>Salud</h2><p>Pulso y oxígeno en sangre que el reloj comparte con Faro, con la hora de la última medición. Los avisos de WhatsApp incluyen estos datos.</p></div><button id="health-refresh" class="secondary">Actualizar</button></div>
+      <div class="vitals-grid">
+        <article class="card vitals-card" id="vital-heart-card"><span class="vital-label">Frecuencia cardíaca</span><div class="vital-reading"><strong id="vital-heart-value">--</strong><span>lpm</span></div><small id="vital-heart-time">Sin datos</small></article>
+        <article class="card vitals-card" id="vital-oxygen-card"><span class="vital-label">Oxígeno en sangre</span><div class="vital-reading"><strong id="vital-oxygen-value">--</strong><span>%</span></div><small id="vital-oxygen-time">Sin datos</small></article>
+        <article class="card vitals-card"><span class="vital-label">Pasos hoy</span><div class="vital-reading"><strong id="vital-steps-value">--</strong><span>pasos</span></div><small id="vital-source">Reloj DM56 · Health Connect</small></article>
+      </div>
+      <article class="card vitals-status-card">
+        <h3>Estado de la monitorización</h3>
+        <p id="vital-status" class="status-line" role="status">Esperando datos del reloj.</p>
+        <p id="vital-note" class="vitals-note"></p>
+        <p class="vitals-hint">El reloj mide de forma automática cada pocos minutos. Para una medición al momento, abre la pantalla de pulso en el reloj.</p>
       </article>
     </section>
     <section id="people-view" class="view" role="tabpanel" aria-labelledby="tab-people" tabindex="-1">
@@ -290,6 +305,6 @@
       </div>
     </div>
   </dialog>
-  <script src="/assets/app.js?v=55" defer></script>
+  <script src="/assets/app.js?v=56" defer></script>
 </body>
 </html>

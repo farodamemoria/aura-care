@@ -417,7 +417,7 @@ function renderHealth({inventory, tracking, reviews, contacts, events}) {
 }
 
 async function load() {
-  const labels = ['personas', 'personas por aclarar', 'cuidados', 'paciente', 'memoria', 'ubicación', 'ejercicios', 'resumen de ejercicios', 'agenda', 'estadísticas', 'dispositivos', 'transmisiones', 'panel longitudinal', 'patrulla', 'uso de cámara', 'rastreadores'];
+  const labels = ['personas', 'personas por aclarar', 'cuidados', 'paciente', 'memoria', 'ubicación', 'ejercicios', 'resumen de ejercicios', 'agenda', 'estadísticas', 'dispositivos', 'transmisiones', 'panel longitudinal', 'patrulla', 'uso de cámara', 'rastreadores', 'constantes del reloj'];
   const requests = [
     api('/v1/people'), api('/v1/reviews'), api('/v1/care-contacts'), api('/v1/patient-profile'),
     api('/v1/events?limit=500'), api('/v1/location-sessions/active'),
@@ -429,6 +429,7 @@ async function load() {
     api('/v1/camera/patrol'),
     api('/v1/camera/usage'),
     api('/v1/trackers'),
+    api('/v1/health/vitals'),
   ];
   const settled = await Promise.allSettled(requests);
   const failed = [];
@@ -454,6 +455,7 @@ async function load() {
   const patrol = pick(13) || {};
   const cameraUsage = pick(14);
   const trackers = pick(15) || [];
+  const vitals = pick(16);
 
   const pending = reviews.filter(review => review.status === 'pending');
   document.querySelector('#people-count').textContent = people.length;
@@ -477,6 +479,7 @@ async function load() {
   renderHealth({inventory: devices, tracking, reviews, contacts, events});
   renderDevices(devices, liveViews, trackers);
   renderPatrol(patrol, cameraUsage);
+  renderHealthVitals(vitals);
   renderCameraEye();
   populateKnownPersonOptions(people);
   renderPeople(people);
@@ -490,6 +493,61 @@ async function load() {
 
   if (failed.length) toast(`No se pudo cargar: ${failed.join(', ')}.`, 'error');
 }
+
+/* ------------------------------- Salud ---------------------------------- */
+
+function setVitalTone(card, tone) {
+  if (card) card.dataset.tone = tone;
+}
+
+function renderHealthVitals(vitals) {
+  const heart = document.querySelector('#vital-heart-value');
+  const oxygen = document.querySelector('#vital-oxygen-value');
+  const steps = document.querySelector('#vital-steps-value');
+  const heartTime = document.querySelector('#vital-heart-time');
+  const oxygenTime = document.querySelector('#vital-oxygen-time');
+  const status = document.querySelector('#vital-status');
+  const note = document.querySelector('#vital-note');
+  if (!heart || !oxygen) return;
+  if (!vitals || !vitals.available) {
+    heart.textContent = '--';
+    oxygen.textContent = '--';
+    if (steps) steps.textContent = '--';
+    heartTime.textContent = 'Sin datos';
+    oxygenTime.textContent = 'Sin datos';
+    status.textContent = 'Todavía no hay constantes del reloj. Abre Faro en el móvil para que sincronice.';
+    note.textContent = '';
+    setVitalTone(document.querySelector('#vital-heart-card'), 'neutral');
+    setVitalTone(document.querySelector('#vital-oxygen-card'), 'neutral');
+    return;
+  }
+  const age = vitals.age_minutes;
+  const measured = vitals.measured_at ? new Date(vitals.measured_at) : null;
+  const clock = measured ? measured.toLocaleTimeString('es-ES', {hour: '2-digit', minute: '2-digit'}) : '';
+  const heartValue = vitals.heart_rate_bpm;
+  const oxygenValue = vitals.oxygen_percent;
+  heart.textContent = heartValue != null ? String(heartValue) : '--';
+  oxygen.textContent = oxygenValue != null ? Number(oxygenValue).toFixed(1).replace(/\.0$/, '') : '--';
+  if (steps) steps.textContent = vitals.steps_today != null ? String(vitals.steps_today) : '--';
+  const ageText = timeAgoText(age);
+  const when = `${ageText}${clock ? ` · ${clock}` : ''}`;
+  heartTime.textContent = heartValue != null ? when : 'Sin datos';
+  oxygenTime.textContent = oxygenValue != null ? when : 'Sin datos';
+  setVitalTone(document.querySelector('#vital-heart-card'),
+    heartValue == null ? 'neutral' : (heartValue < 50 || heartValue > 110 ? 'bad' : heartValue > 100 ? 'warn' : 'good'));
+  setVitalTone(document.querySelector('#vital-oxygen-card'),
+    oxygenValue == null ? 'neutral' : (oxygenValue < 90 ? 'bad' : oxygenValue < 95 ? 'warn' : 'good'));
+  status.textContent = `Última medición ${ageText}${clock ? ` (${clock})` : ''}.`;
+  status.dataset.tone = toneForAge(age, 10, 30);
+  note.textContent = vitals.note || '';
+}
+
+async function loadHealthVitals() {
+  try { renderHealthVitals(await api('/v1/health/vitals')); } catch { /* el resto del panel sigue funcionando */ }
+}
+setInterval(loadHealthVitals, 60000);
+const healthRefresh = document.querySelector('#health-refresh');
+if (healthRefresh) healthRefresh.addEventListener('click', loadHealthVitals);
 
 const eventLabels = {conversation: 'Conversación', episode: 'Pérdida de memoria o episodio', help_request: 'Petición de ayuda', location: 'Ubicación', recognition: 'Persona reconocida', caregiver_action: 'Acción familiar', hazard: 'Peligro detectado', object_location: 'Objeto recordado', routine: 'Rutina', system: 'Sistema'};
 const hazardLabels = {smoke_or_fire: 'Fuego o humo', broken_glass: 'Cristales rotos', dangerous_impact: 'Impacto fuerte', water_running: 'Agua corriendo', cookware_heating: 'Cocina encendida', fridge_open: 'Nevera abierta', door_open: 'Puerta abierta', keys_location: 'Llaves localizadas'};
