@@ -1711,6 +1711,50 @@ function cameraCard(inventory) {
   return card;
 }
 
+/**
+ * KAN-259: tarjeta del llavero en Dispositivos, con la misma accion que Ojo y Camara:
+ * comprobar la conexion AHORA (escaneo BLE bajo demanda desde el movil).
+ */
+function trackerCard(trackers) {
+  const tracker = (trackers || [])[0];
+  const card = document.createElement('article');
+  card.className = 'device-card device-card--tracker';
+  const head = document.createElement('div');
+  head.className = 'device-card-head';
+  const title = document.createElement('strong');
+  title.textContent = tracker ? tracker.name : 'Llaves (llavero BLE)';
+  const age = tracker ? minutesAgo(tracker.last_seen_at) : null;
+  head.append(title, statusChip(Boolean(tracker && age != null && age < 12 * 60), 'En linea', 'Sin senal'));
+  const meta = document.createElement('p');
+  meta.className = 'device-meta';
+  meta.textContent = tracker
+    ? `${tracker.place || tracker.status || 'Sin ubicacion'} · ${age != null ? timeAgoText(age) : 'sin datos'}`
+    : 'Sin llavero configurado.';
+  card.append(head, meta);
+  if (tracker) {
+    const actions = document.createElement('div');
+    actions.className = 'device-actions';
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'button-secondary';
+    button.textContent = 'Probar ahora';
+    button.onclick = async () => {
+      button.disabled = true;
+      const original = button.textContent;
+      button.textContent = 'Comprobando…';
+      try {
+        await testTrackerConnection(tracker);
+      } finally {
+        button.disabled = false;
+        button.textContent = original;
+      }
+    };
+    actions.append(button);
+    card.append(actions);
+  }
+  return card;
+}
+
 function renderDevices(inventory, liveViews, trackers) {
   const target = document.querySelector('#devices');
   if (!target) return;
@@ -1731,6 +1775,7 @@ function renderDevices(inventory, liveViews, trackers) {
   hardware.body.append(sourceCard('glasses', inventory, {permissions: true}));
   hardware.body.append(sourceCard('phone', inventory, {permissions: true}));
   hardware.body.append(cameraCard(inventory));
+  hardware.body.append(trackerCard(trackers));
   hardware.body.append(sourceCard('portal', inventory, {permissions: true}));
   hardware.body.append(sourceCard('backend', inventory, {onlineText: 'Servicio activo', offlineText: 'Sin actividad'}));
   target.append(hardware.section);
