@@ -617,6 +617,8 @@ function renderFaroDevices(vitals, devices, trackers) {
       detail: tracker
         ? `${tracker.place || tracker.status || 'Sin ubicación'} · ${timeAgoText(trackerAge)}`
         : 'Sin llavero configurado.',
+      action: tracker ? () => testTrackerConnection(tracker) : null,
+      actionLabel: 'Probar ahora',
     },
   ];
   items.forEach(item => {
@@ -631,8 +633,59 @@ function renderFaroDevices(vitals, devices, trackers) {
     detail.className = 'device-meta';
     detail.textContent = item.detail;
     card.append(head, detail);
+    if (item.action) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'button-secondary';
+      button.style.marginTop = '8px';
+      button.textContent = item.actionLabel || 'Probar ahora';
+      button.addEventListener('click', async () => {
+        button.disabled = true;
+        const original = button.textContent;
+        button.textContent = 'Comprobando…';
+        try {
+          await item.action();
+        } finally {
+          button.disabled = false;
+          button.textContent = original;
+        }
+      });
+      card.append(button);
+    }
     target.append(card);
   });
+}
+
+/**
+ * KAN-259: comprueba AHORA el llavero. El portal pide el escaneo, el movil lo hace por BLE
+ * y aqui se muestra el resultado.
+ */
+async function testTrackerConnection(tracker) {
+  try {
+    const scan = await api(`/v1/trackers/${tracker.id}/scan`, {method: 'POST'});
+    toast(`Comprobando ${tracker.name}… acerca el llavero al móvil.`, 'info');
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      const current = await api(`/v1/trackers/scans/${scan.id}`);
+      if (current.status === 'found') {
+        const signal = current.rssi != null ? ` (señal ${current.rssi} dBm)` : '';
+        toast(`${tracker.name} detectado${signal}.`, 'success');
+        load();
+        return;
+      }
+      if (current.status === 'not_found') {
+        toast(`El móvil no ha detectado ${tracker.name}. Acércalo y vuelve a probar.`, 'error');
+        return;
+      }
+      if (current.status === 'expired') {
+        toast('El móvil no ha respondido. Abre Faro en el móvil y reintenta.', 'error');
+        return;
+      }
+    }
+    toast('Sin respuesta del móvil. Abre Faro en el móvil y reintenta.', 'error');
+  } catch (error) {
+    notify(error);
+  }
 }
 
 async function loadHealthVitals() {

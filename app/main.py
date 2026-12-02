@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import os
 import json
@@ -8120,6 +8120,108 @@ def list_trackers(authorization: Optional[str] = Header(default=None)) -> list[T
     """KAN-165: rastreadores vinculados (llaves, cartera...) y su ultimo estado conocido."""
     require_auth_or_device(authorization)
     return repository.list_trackers()
+
+
+class TrackerScanResult(BaseModel):
+    found: bool
+    rssi: Optional[int] = None
+    device_name: Optional[str] = Field(default=None, max_length=60)
+
+
+class TrackerScan(BaseModel):
+    id: str
+    tracker_id: UUID
+    tracker_name: str
+    status: str = "pending"
+    requested_at: datetime
+    answered_at: Optional[datetime] = None
+    rssi: Optional[int] = None
+    requested_by: str = "portal"
+
+
+# KAN-259: peticiones de escaneo bajo demanda del llavero. Son efimeras (90 s), por eso
+# viven en memoria y no en la base de datos.
+_tracker_scans: dict[str, TrackerScan] = {}
+_tracker_scans_lock = Lock()
+TRACKER_SCAN_TTL_SECONDS = 90
+
+
+def _prune_tracker_scans() -> None:
+    now = datetime.now(timezone.utc)
+    with _tracker_scans_lock:
+        expired = [
+            scan_id
+            for scan_id, scan in _tracker_scans.items()
+            if (now - scan.requested_at).total_seconds() > TRACKER_SCAN_TTL_SECONDS
+        ]
+        for scan_id in expired:
+            scan = _tracker_scans.pop(scan_id, None)
+            if scan is not None and scan.status == "pending":
+                scan.status = "expired"
+
+
+@app.post("/v1/trackers/{tracker_id}/scan", response_model=TrackerScan, status_code=202)
+def start_tracker_scan(
+    tracker_id: UUID, authorization: Optional[str] = Header(default=None),
+) -> TrackerScan:
+    """El portal pide una comprobacion AHORA del llavero (escaneo BLE bajo demanda)."""
+    require_auth(authorization)
+    _prune_tracker_scans()
+    tracker = next((t for t in repository.list_trackers() if t.id == tracker_id), None)
+    if tracker is None:
+        raise HTTPException(status_code=404, detail="Tracker not found")
+    scan = TrackerScan(
+        id=uuid4().hex,
+        tracker_id=tracker.id,
+        tracker_name=tracker.name,
+        status="pending",
+        requested_at=datetime.now(timezone.utc),
+    )
+    with _tracker_scans_lock:
+        _tracker_scans[scan.id] = scan
+    return scan
+
+
+@app.get("/v1/trackers/scans/pending", response_model=list[TrackerScan])
+def pending_tracker_scans(authorization: Optional[str] = Header(default=None)) -> list[TrackerScan]:
+    """El movil pregunta si hay alguna comprobacion de llavero pendiente."""
+    require_auth_or_device(authorization)
+    _prune_tracker_scans()
+    with _tracker_scans_lock:
+        return [scan for scan in _tracker_scans.values() if scan.status == "pending"]
+
+
+@app.get("/v1/trackers/scans/{scan_id}", response_model=TrackerScan)
+def get_tracker_scan(scan_id: str, authorization: Optional[str] = Header(default=None)) -> TrackerScan:
+    """El portal consulta el resultado de la comprobacion."""
+    require_auth(authorization)
+    _prune_tracker_scans()
+    with _tracker_scans_lock:
+        scan = _tracker_scans.get(scan_id)
+    if scan is None:
+        raise HTTPException(status_code=404, detail="Scan not found")
+    return scan
+
+
+@app.post("/v1/trackers/scans/{scan_id}/result", response_model=TrackerScan)
+def finish_tracker_scan(
+    scan_id: str,
+    request: TrackerScanResult,
+    authorization: Optional[str] = Header(default=None),
+) -> TrackerScan:
+    """El movil publica el resultado del escaneo BLE."""
+    require_auth_or_device(authorization)
+    _prune_tracker_scans()
+    with _tracker_scans_lock:
+        scan = _tracker_scans.get(scan_id)
+        if scan is None:
+            raise HTTPException(status_code=404, detail="Scan not found")
+        scan.status = "found" if request.found else "not_found"
+        scan.rssi = request.rssi
+        scan.answered_at = datetime.now(timezone.utc)
+    if request.found:
+        repository.set_tracker_status(scan.tracker_id, "near", "", "ble")
+    return scan
 
 
 @app.get("/v1/trackers/status", response_model=Tracker)
