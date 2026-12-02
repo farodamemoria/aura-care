@@ -25,7 +25,7 @@ import calendar
 import threading
 import logging
 from cryptography.fernet import Fernet
-from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile, status
+from fastapi import BackgroundTasks, FastAPI, File, Form, Header, HTTPException, Request, UploadFile, status
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -161,6 +161,18 @@ class ObjectMemoryCreate(BaseModel):
 class ObjectMemory(ObjectMemoryCreate):
     id: UUID
     seen_at: datetime
+    created_at: datetime
+
+
+class PlaceCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
+    radius_meters: float = Field(default=80, ge=10, le=1000)
+
+
+class Place(PlaceCreate):
+    id: UUID
     created_at: datetime
 
 
@@ -750,6 +762,8 @@ class EmergencyAlertCreate(BaseModel):
     location_source: Optional[str] = Field(default=None, pattern="^(gps|network|last_known)$")
     location_recorded_at: Optional[datetime] = None
     tracking_url: Optional[str] = Field(default=None, max_length=500)
+    # KAN-257: que dispositivo detecto el peligro (gafas, movil, Tapo, reloj...).
+    detected_by: Optional[str] = Field(default=None, max_length=80)
 
 
 class EmergencyAlertSubmission(EmergencyAlertCreate):
@@ -795,35 +809,124 @@ def minutes_label(minutes: int) -> str:
     return "1 minuto" if minutes == 1 else f"{minutes} minutos"
 
 
+FAMILY_FALL_LABELS = ("caída", "caida", "golpe", "fall", "impacto")
+CONFIRMATION_FOOTER = (
+    "Me quedo esperando tu confirmación. Si no respondes, en unos minutos avisaré al 112."
+)
+
+
+def _family_patient_name() -> str:
+    profile = repository.get_patient_profile()
+    if profile is not None and getattr(profile, "preferred_name", None):
+        return profile.preferred_name
+    return "la persona a la que cuida Faro"
+
+
+def _looks_patient_directed(text: str) -> bool:
+    lowered = (text or "").casefold()
+    markers = ("¿te ", "te he visto", "te he oído", "no te ", "quédate", "quedate",
+               "estoy contigo", "no intentes", "respira despacio")
+    return any(marker in lowered for marker in markers)
+
+
+def _family_location_line(
+    alert: EmergencyAlertCreate, reference: datetime, home_label: Optional[str],
+) -> str:
+    if alert.latitude is not None and alert.longitude is not None:
+        line = f"Ubicación: https://maps.google.com/?q={alert.latitude},{alert.longitude}"
+        age_minutes = location_age_minutes(alert.location_recorded_at, reference)
+        stale_minutes = int(LOCATION_STALE_AFTER.total_seconds() // 60)
+        if age_minutes >= stale_minutes:
+            line += f" (última posición conocida, hace {minutes_label(age_minutes)})"
+        elif alert.location_accuracy_meters is not None:
+            line += f" (precisión ±{round(alert.location_accuracy_meters)} m)"
+        if alert.tracking_url:
+            line += f"\nSeguimiento en directo: {alert.tracking_url}"
+        return line
+    if alert.tracking_url:
+        return f"Seguimiento en directo: {alert.tracking_url}"
+    if home_label:
+        return f"Domicilio: {home_label}"
+    return ""
+
+
+def build_family_alert_message(
+    alert: EmergencyAlertCreate,
+    reference: Optional[datetime] = None,
+    home_label: Optional[str] = None,
+    has_photo: bool = False,
+) -> str:
+    """KAN-253: mensaje para la FAMILIA (WhatsApp), nunca dirigido al paciente."""
+    reference = reference or now()
+    name = _family_patient_name()
+    label = (alert.alert_type or ALERT_KIND_LABELS.get(alert.kind, alert.kind)).strip()
+    detail = (alert.context or "").strip()
+    if not detail and alert.spoken_message and not _looks_patient_directed(alert.spoken_message):
+        detail = alert.spoken_message.strip()
+    if detail and detail[-1] not in ".:!?":
+        detail += "."
+    location_line = _family_location_line(alert, reference, home_label)
+    steps_default = (
+        "Cómo actuar:\n"
+        f"1. Comprueba cómo está {name}.\n"
+        "2. Llama al 112 si no responde, tiene dolor intenso, sangrado o mareos.\n"
+        "3. Si está bien, dale apoyo con calma y valora si necesita atención médica."
+    )
+    steps_fall = (
+        "Cómo actuar:\n"
+        "1. Comprueba si está bien: llámale o acércate y confirma que responde, "
+        "está consciente y no tiene heridas graves.\n"
+        "2. Llama al 112 si no responde, está desorientado/a, tiene dolor intenso, "
+        "sangrado, mareos o no puede levantarse.\n"
+        "3. Si está bien, dale apoyo con calma, revisa si tiene golpes y valora si "
+        "necesita atención médica."
+    )
+    is_vitals = "constantes" in label.casefold()
+    device_line = f"Detectado por: {alert.detected_by.strip()}." if (alert.detected_by or "").strip() else ""
+    is_escalation = label.casefold().startswith("sin confirmación") or label.casefold().startswith("sin confirmacion")
+    footer = "" if is_escalation else CONFIRMATION_FOOTER
+    if is_vitals:
+        header = [f"Aviso de Faro da Memoria para la familia de {name}."]
+        if device_line:
+            header.append(device_line)
+        header.append(f"Constantes del reloj: {detail}" if detail else "Constantes del reloj.")
+        if location_line:
+            header.append(location_line)
+        if has_photo:
+            header.append("Se adjunta la última foto de la cámara.")
+        header.append(steps_default)
+        if footer:
+            header.append(footer)
+        return "\n".join(line for line in header if line).strip()
+    header = [f"Aviso de Faro da Memoria para la familia de {name}."]
+    if device_line:
+        header.append(device_line)
+    if detail:
+        header.append(f"Qué ha pasado: {detail}")
+    else:
+        header.append(f"Qué ha pasado: posible {label.lower()}.")
+    if location_line:
+        header.append(location_line)
+    if has_photo:
+        header.append("Se adjunta la foto que ha tomado la cámara.")
+    vitals = health_vitals_note().strip()
+    if vitals and not is_vitals:
+        header.append(vitals)
+    if any(token in label.casefold() or token in detail.casefold() for token in FAMILY_FALL_LABELS) or is_escalation:
+        header.append(steps_fall if not is_escalation else steps_default)
+    else:
+        header.append(steps_default)
+    if footer:
+        header.append(footer)
+    return "\n".join(line for line in header if line).strip()
+
+
 def build_alert_message(
     alert: EmergencyAlertCreate, reference: Optional[datetime] = None,
     home_label: Optional[str] = None,
 ) -> str:
-    reference = reference or now()
-    location = ""
-    if alert.latitude is not None and alert.longitude is not None:
-        location = f" https://maps.google.com/?q={alert.latitude},{alert.longitude}"
-        age_minutes = location_age_minutes(alert.location_recorded_at, reference)
-        stale_minutes = int(LOCATION_STALE_AFTER.total_seconds() // 60)
-        if age_minutes >= stale_minutes:
-            location += f" (última posición conocida, hace {age_minutes} min)"
-        elif alert.location_accuracy_meters is not None:
-            quality = "precisión aproximada" if alert.location_accuracy_meters > LOCATION_APPROXIMATE_METERS else "precisión"
-            source = f", {alert.location_source}" if alert.location_source else ""
-            location += f" ({quality}: ±{round(alert.location_accuracy_meters)} m{source})"
-        elif alert.location_source:
-            location += f" ({alert.location_source})"
-    if alert.tracking_url:
-        location += f" Seguimiento: {alert.tracking_url}"
-    if not location and home_label:
-        location = f" Domicilio del paciente: {home_label}."
-    alert_type = alert.alert_type or ALERT_KIND_LABELS.get(alert.kind, alert.kind)
-    parts = [f"Alerta de Faro da Memoria. Tipo: {alert_type}."]
-    if alert.context and alert.context.strip() != alert.spoken_message.strip():
-        parts.append(f"Qué ha pasado: {alert.context.strip()}")
-    parts.append(alert.spoken_message)
-    return (" ".join(part for part in parts if part).strip() + location
-            + health_vitals_note()).strip()
+    """Compatibilidad KAN-41/KAN-147: alias del mensaje para la familia (KAN-253)."""
+    return build_family_alert_message(alert, reference=reference, home_label=home_label)
 
 
 def prefer_location(new: LocationPoint, current: Optional[LocationPoint]) -> bool:
@@ -1006,6 +1109,7 @@ class SourceActivity(BaseModel):
     source: str
     last_event_at: Optional[datetime] = None
     events_24h: int = 0
+    battery_percent: Optional[int] = None
 
 
 class DeviceSettings(BaseModel):
@@ -1106,7 +1210,11 @@ class TrackerUpdate(BaseModel):
 class TrackerStatusUpdate(BaseModel):
     status: str = Field(pattern="^(near|far|lost|unknown|home)$")
     place: str = Field(default="", max_length=120)
-    source: str = Field(default="manual", pattern="^(manual|phone|portal|ai|tracker)$")
+    source: str = Field(default="manual", pattern="^(manual|phone|portal|ai|tracker|ble)$")
+    # KAN-185: coordenadas del movil cuando detecta el llavero.
+    latitude: Optional[float] = Field(default=None, ge=-90, le=90)
+    longitude: Optional[float] = Field(default=None, ge=-180, le=180)
+    location_accuracy_meters: Optional[float] = Field(default=None, ge=0, le=10000)
 
 
 class Tracker(BaseModel):
@@ -1118,6 +1226,11 @@ class Tracker(BaseModel):
     source: str = "manual"
     last_seen_at: Optional[datetime] = None
     updated_at: datetime
+    # KAN-185: ultima posicion conocida (coordenadas del movil al detectar el llavero).
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+    location_accuracy_meters: Optional[float] = None
+    located_at: Optional[datetime] = None
 
 
 
@@ -1220,22 +1333,6 @@ def _alert_label(alert: EmergencyAlertCreate) -> str:
     return label
 
 
-def _template_body(alert: EmergencyAlertCreate, location: str, home_note: str) -> str:
-    """KAN-221: la plantilla tambien lleva la interpretacion de la IA, no solo la frase hablada."""
-    label = _alert_label(alert)
-    context = (alert.context or "").strip()
-    parts: list[str] = []
-    if context.lower().startswith(label.lower()):
-        parts.append(context)
-    else:
-        parts.append(f"{label}.")
-        if context and context != alert.spoken_message.strip():
-            parts.append(f"Qué ha pasado: {context}")
-    parts.append(alert.spoken_message)
-    body = (" ".join(part for part in parts if part) + location + home_note)[:900]
-    return (body + health_vitals_note())[:1000]
-
-
 class NoopAlertProvider:
     def send(self, contact: CareContact, alert: EmergencyAlertCreate, image: Optional[bytes] = None) -> AlertDelivery:
         return AlertDelivery(message_id=None, photo_status="test_mode" if image else "not_requested")
@@ -1287,13 +1384,20 @@ class MetaWhatsAppProvider:
         home_label = (home.label() if home else None) or None
         share_location = scope in ("full", "location")
         share_home = scope == "full"
-        message = build_alert_message(alert, home_label=home_label if share_home else None)
-        location = ""
-        if share_location and alert.latitude is not None and alert.longitude is not None:
-            location = f" https://maps.google.com/?q={alert.latitude},{alert.longitude}"
-        home_note = ""
-        if share_home and home_label and alert.latitude is None and alert.longitude is None and not alert.tracking_url:
-            home_note = f" Domicilio del paciente: {home_label}."
+        # KAN-253: el mensaje se escribe siempre para la familia, nunca para el paciente.
+        allowed_home = home_label if share_home else None
+        if not share_location:
+            alert = alert.model_copy(update={
+                "latitude": None, "longitude": None,
+                "location_accuracy_meters": None, "location_source": None,
+                "location_recorded_at": None, "tracking_url": None,
+            })
+        message = build_family_alert_message(alert, home_label=allowed_home, has_photo=bool(image))
+        # WhatsApp rechaza saltos de linea en los parametros de plantilla (#132018):
+        # la plantilla va en una sola linea; el texto y el pie de foto conservan el formato.
+        template_body = " ".join(
+            build_family_alert_message(alert, home_label=allowed_home, has_photo=bool(image)).split()
+        )[:1000]
         text_payload = json.dumps({
             "messaging_product": "whatsapp",
             "to": contact.phone_e164.removeprefix("+"),
@@ -1309,7 +1413,7 @@ class MetaWhatsAppProvider:
                 "language": {"code": self.template_language},
                 "components": [{"type": "body", "parameters": [
                     {"type": "text", "text": alert.alert_type or ALERT_KIND_LABELS.get(alert.kind, alert.kind)},
-                    {"type": "text", "text": _template_body(alert, location, home_note)},
+                    {"type": "text", "text": template_body},
                 ]}],
             },
         }).encode("utf-8")
@@ -1334,9 +1438,9 @@ class MetaWhatsAppProvider:
             return AlertDelivery(message_id=message_id, channel=channel, template_error=template_error)
         try:
             media_id = self._upload_jpeg(image)
-            # KAN-221: el pie de la foto debe explicar QUE pasa (tipo + interpretacion), no solo ubicar.
-            caption = build_alert_message(
-                alert, home_label=home_label if share_home else None,
+            # KAN-253: el pie de la foto tambien habla a la familia.
+            caption = build_family_alert_message(
+                alert, home_label=allowed_home, has_photo=False,
             ).strip()[:1024]
             photo_result = self._post_json(json.dumps({
                 "messaging_product": "whatsapp",
@@ -1348,6 +1452,35 @@ class MetaWhatsAppProvider:
             return AlertDelivery(message_id=message_id, photo_message_id=photo_message_id, photo_status="sent", channel=channel, template_error=template_error)
         except (RuntimeError, urllib.error.URLError, urllib.error.HTTPError, json.JSONDecodeError):
             return AlertDelivery(message_id=message_id, photo_status="failed", channel=channel, template_error=template_error)
+
+    def send_text(self, phone_e164: str, body: str) -> str:
+        """Respuesta libre a un familiar que acaba de escribir (ventana de 24 h de WhatsApp)."""
+        payload = json.dumps({
+            "messaging_product": "whatsapp",
+            "to": phone_e164.removeprefix("+"),
+            "type": "text",
+            "text": {"body": body[:4000], "preview_url": False},
+        }).encode("utf-8")
+        result = self._post_json(payload)
+        message_id = result.get("messages", [{}])[0].get("id")
+        if not message_id:
+            raise RuntimeError("WhatsApp did not return a message identifier")
+        return message_id
+
+    def download_media(self, media_id: str) -> tuple[bytes, str]:
+        """Descarga una nota de voz o imagen recibida por WhatsApp."""
+        info_request = urllib.request.Request(
+            f"https://graph.facebook.com/v23.0/{media_id}",
+            headers={"Authorization": f"Bearer {self.token}"},
+        )
+        with urllib.request.urlopen(info_request, timeout=15) as response:
+            info = json.loads(response.read())
+        url = info.get("url")
+        if not url:
+            raise RuntimeError("WhatsApp did not return a media download url")
+        media_request = urllib.request.Request(url, headers={"Authorization": f"Bearer {self.token}"})
+        with urllib.request.urlopen(media_request, timeout=30) as response:
+            return response.read(), str(info.get("mime_type") or "audio/ogg")
 
 
 class NoopFaceProvider:
@@ -1396,11 +1529,12 @@ class RekognitionFaceProvider:
                 CollectionId=self.collection_id, Image={"Bytes": image},
                 FaceMatchThreshold=CONFIDENCE_MINIMUM, MaxFaces=3,
             )
-        except (self.client.exceptions.InvalidParameterException, self.client.exceptions.InvalidImageFormatException) as exc:
-            logging.getLogger("aura.recognition").warning("Frame descartado (%s)", type(exc).__name__)
-            raise NoFaceDetectedError from exc
         except Exception as exc:  # noqa: BLE001 - nunca tumbar la peticion por un frame corrupto
-            logging.getLogger("aura.recognition").warning("Rekognition no disponible: %s", exc)
+            name = type(exc).__name__
+            if name in {"InvalidParameterException", "InvalidImageFormatException"}:
+                logging.getLogger("aura.recognition").warning("Frame descartado (%s)", name)
+            else:
+                logging.getLogger("aura.recognition").warning("Rekognition no disponible: %s", exc)
             raise NoFaceDetectedError from exc
         if response.get("SearchedFaceConfidence", 0.0) < FACE_DETECTION_MINIMUM:
             raise NoFaceDetectedError
@@ -1465,6 +1599,7 @@ class InMemoryRepository:
                 self.people[person.id] = person
         self.memories: dict[UUID, Memory] = {}
         self.object_memories: dict[UUID, ObjectMemory] = {}
+        self.places: dict[UUID, Place] = {}
         self.medication_plans: dict[UUID, MedicationPlan] = {}
         self.medication_doses: dict[UUID, MedicationDose] = {}
         self.safe_zones: dict[UUID, SafeZone] = {}
@@ -1519,6 +1654,10 @@ class InMemoryRepository:
             description TEXT, confidence REAL, source TEXT,
             seen_at TEXT NOT NULL, created_at TEXT NOT NULL
         )""")
+        self.event_db.execute("""CREATE TABLE IF NOT EXISTS places (
+            id TEXT PRIMARY KEY, name TEXT NOT NULL, latitude REAL NOT NULL,
+            longitude REAL NOT NULL, radius_meters REAL NOT NULL, created_at TEXT NOT NULL
+        )""")
         self.event_db.execute("""CREATE TABLE IF NOT EXISTS medication_plans (
             id TEXT PRIMARY KEY, medication TEXT NOT NULL, dose TEXT, times_json TEXT NOT NULL,
             notes TEXT, enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL
@@ -1563,6 +1702,10 @@ class InMemoryRepository:
         self.event_db.execute("""CREATE TABLE IF NOT EXISTS whatsapp_status (
             wamid TEXT PRIMARY KEY, status TEXT NOT NULL, recipient TEXT,
             errors TEXT, updated_at TEXT NOT NULL
+        )""")
+        self.event_db.execute("""CREATE TABLE IF NOT EXISTS whatsapp_inbound (
+            wamid TEXT PRIMARY KEY, phone TEXT NOT NULL, body TEXT,
+            received_at TEXT NOT NULL
         )""")
         self.event_db.execute("""CREATE TABLE IF NOT EXISTS family_alert_rules (
             id TEXT PRIMARY KEY, keywords TEXT NOT NULL, description TEXT NOT NULL,
@@ -1618,6 +1761,13 @@ class InMemoryRepository:
                 seen_at=row["seen_at"], created_at=row["created_at"],
             )
             self.object_memories[object_memory.id] = object_memory
+        for row in self.event_db.execute("SELECT * FROM places ORDER BY created_at ASC").fetchall():
+            place = Place(
+                id=row["id"], name=row["name"], latitude=row["latitude"],
+                longitude=row["longitude"], radius_meters=row["radius_meters"],
+                created_at=row["created_at"],
+            )
+            self.places[place.id] = place
         for row in self.event_db.execute("SELECT * FROM medication_plans ORDER BY created_at ASC").fetchall():
             plan = MedicationPlan(
                 id=row["id"], medication=row["medication"], dose=row["dose"],
@@ -1973,6 +2123,7 @@ class InMemoryRepository:
 
     def device_connection_test(self, device: str) -> DeviceConnectionTest:
         """KAN-180: prueba real de conexion usando la ultima actividad registrada."""
+        _load_source_heartbeats()
         started = now()
         last_activity: Optional[datetime] = None
         label = DEVICE_LABELS.get(device, device)
@@ -1994,14 +2145,21 @@ class InMemoryRepository:
                 ).fetchone()
             last_activity = datetime.fromisoformat(row["last_at"]) if row and row["last_at"] else None
             total = int(row["total"]) if row else 0
-            online = bool(last_activity and (now() - last_activity) < timedelta(minutes=15))
-            if last_activity:
-                minutes = max(0, int((now() - last_activity).total_seconds() // 60))
-                detail = f"{total} evento(s); última actividad hace {minutes} min"
-            elif device == "backend":
-                detail = "Servicio accesible, sin eventos registrados"
+            heartbeat = _SOURCE_HEARTBEATS.get(device)
+            if heartbeat is not None and (last_activity is None or heartbeat > last_activity):
+                last_activity = heartbeat
+            if device == "backend":
+                # El servicio acaba de responder a esta prueba: esta vivo aunque no haya eventos.
+                online = True
+                last_activity = now()
+                detail = f"Servicio activo · {total} evento(s) registrados"
             else:
-                detail = "Sin actividad registrada todavía"
+                online = bool(last_activity and (now() - last_activity) < timedelta(minutes=15))
+                if last_activity:
+                    minutes = max(0, int((now() - last_activity).total_seconds() // 60))
+                    detail = f"{total} evento(s); última actividad hace {minutes} min"
+                else:
+                    detail = "Sin actividad registrada todavía"
         elapsed_ms = max(1, int((now() - started).total_seconds() * 1000))
         return DeviceConnectionTest(
             device=device, label=label, online=online, checked_at=now(),
@@ -2010,6 +2168,7 @@ class InMemoryRepository:
 
     def device_inventory(self) -> DeviceInventory:
         """KAN-75 Fase 1: inventario de dispositivos autorizados + actividad por canal."""
+        _load_source_heartbeats()
         with self.lock:
             rows = self.event_db.execute(
                 "SELECT id, role, created_at, revoked_at FROM device_credentials ORDER BY created_at DESC"
@@ -2038,6 +2197,9 @@ class InMemoryRepository:
             row = by_source.get(source)
             last_at = datetime.fromisoformat(row["last_at"]) if row and row["last_at"] else None
             total = int(row["total"]) if row else 0
+            heartbeat = _SOURCE_HEARTBEATS.get(source)
+            if heartbeat is not None and (last_at is None or heartbeat > last_at):
+                last_at = heartbeat
             if source == "backend":
                 # El propio backend responde a esta peticion: el servicio esta vivo ahora
                 # aunque no haya eventos recientes con origen "backend" (evita "Sin actividad").
@@ -2048,6 +2210,7 @@ class InMemoryRepository:
                     source=source,
                     last_event_at=last_at,
                     events_24h=total,
+                    battery_percent=_SOURCE_BATTERY.get(source),
                 )
             )
         consent = False
@@ -2087,6 +2250,21 @@ class InMemoryRepository:
                 (json.dumps(metadata, ensure_ascii=False), str(event_id)),
             )
             self.event_db.commit()
+
+    def record_whatsapp_inbound(self, wamid: str, phone: str, body: str) -> bool:
+        """Guarda un mensaje entrante. Devuelve False si ya estaba (reintento de Meta)."""
+        with self.lock:
+            existing = self.event_db.execute(
+                "SELECT 1 FROM whatsapp_inbound WHERE wamid=?", (wamid,)
+            ).fetchone()
+            if existing:
+                return False
+            self.event_db.execute(
+                "INSERT INTO whatsapp_inbound VALUES (?, ?, ?, ?)",
+                (wamid, phone, body[:2000], now().isoformat()),
+            )
+            self.event_db.commit()
+            return True
 
     def record_whatsapp_status(self, wamid: str, status: str, recipient: str, errors: str) -> None:
         with self.lock:
@@ -2364,6 +2542,47 @@ class InMemoryRepository:
             )
             self.event_db.commit()
 
+    def save_source_heartbeats(self, payload: dict) -> None:
+        """KAN-247: latidos por dispositivo; sobreviven a reinicios del backend."""
+        with self.lock:
+            self.event_db.execute(
+                "INSERT OR REPLACE INTO configuration(key, value_json) VALUES('source_heartbeats', ?)",
+                (json.dumps(payload, ensure_ascii=False),),
+            )
+            self.event_db.commit()
+
+    def get_source_heartbeats(self) -> Optional[dict]:
+        row = self.event_db.execute(
+            "SELECT value_json FROM configuration WHERE key='source_heartbeats'"
+        ).fetchone()
+        if not row:
+            return None
+        try:
+            data = json.loads(row[0])
+        except (TypeError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def save_source_batteries(self, payload: dict) -> None:
+        with self.lock:
+            self.event_db.execute(
+                "INSERT OR REPLACE INTO configuration(key, value_json) VALUES('source_batteries', ?)",
+                (json.dumps(payload, ensure_ascii=False),),
+            )
+            self.event_db.commit()
+
+    def get_source_batteries(self) -> Optional[dict]:
+        row = self.event_db.execute(
+            "SELECT value_json FROM configuration WHERE key='source_batteries'"
+        ).fetchone()
+        if not row:
+            return None
+        try:
+            data = json.loads(row[0])
+        except (TypeError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
     def get_health_vitals(self) -> Optional[dict]:
         row = self.event_db.execute(
             "SELECT value_json FROM configuration WHERE key='last_health_vitals'"
@@ -2400,6 +2619,20 @@ class InMemoryRepository:
                      memory.confidence, memory.source, memory.seen_at.isoformat(),
                      memory.created_at.isoformat())
                     for memory in self.object_memories.values()
+                ],
+            )
+            self.event_db.commit()
+
+    def save_places(self) -> None:
+        with self.lock:
+            self.event_db.execute("DELETE FROM places")
+            self.event_db.executemany(
+                "INSERT INTO places(id, name, latitude, longitude, radius_meters, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    (str(place.id), place.name, place.latitude, place.longitude,
+                     place.radius_meters, place.created_at.isoformat())
+                    for place in self.places.values()
                 ],
             )
             self.event_db.commit()
@@ -2590,6 +2823,8 @@ class InMemoryRepository:
 
     def set_tracker_status(
         self, tracker_id: UUID, status: str, place: str, source: str,
+        latitude: Optional[float] = None, longitude: Optional[float] = None,
+        location_accuracy_meters: Optional[float] = None,
     ) -> Optional[Tracker]:
         with self.lock:
             tracker = self.trackers.get(tracker_id)
@@ -2600,6 +2835,12 @@ class InMemoryRepository:
             tracker.source = source
             tracker.last_seen_at = now()
             tracker.updated_at = now()
+            # KAN-185: si llega una posicion, se guarda como ultima conocida.
+            if latitude is not None and longitude is not None:
+                tracker.latitude = latitude
+                tracker.longitude = longitude
+                tracker.location_accuracy_meters = location_accuracy_meters
+                tracker.located_at = now()
             self._save_trackers()
             return tracker
 
@@ -2744,8 +2985,11 @@ def portal_logout() -> Response:
 # con la contrasena maestra (HTTP Basic) o con el Bearer de las apps.
 PUBLIC_PORTAL_PATHS = (
     "/.well-known/", "/download/", "/v1/whatsapp/webhook", "/assets/",
+    # KAN-41: el enlace de seguimiento que recibe la familia lleva un token secreto y debe
+    # abrirse sin la contrasena del portal.
+    "/v1/location-share/", "/track/",
 )
-PUBLIC_PORTAL_EXACT_PATHS = ("/health", "/v1/pairing/claim", "/login", "/logout")
+PUBLIC_PORTAL_EXACT_PATHS = ("/health", "/v1/pairing/claim", "/login", "/logout", "/privacidad")
 DEFAULT_PORTAL_HOSTS = "farofamilia.loginea.com"
 
 
@@ -2959,8 +3203,110 @@ def enabled_alert_contacts() -> list[CareContact]:
     ]
 
 
+CONFIRMATION_TIMEOUT = timedelta(minutes=int(os.getenv("AURA_CONFIRMATION_TIMEOUT_MINUTES", "10")))
+_PENDING_CONFIRMATIONS: dict[str, dict] = {}
+_PENDING_CONFIRMATIONS_LOCK = Lock()
+
+
+def _is_test_or_followup_alert(alert: EmergencyAlertCreate) -> bool:
+    text = alert.spoken_message.strip().casefold()
+    label = (alert.alert_type or "").casefold()
+    return (
+        text.startswith("prueba de aviso")
+        or text.startswith("aviso de prueba")
+        or label == "aviso de prueba"
+        or label.startswith("sin confirmación")
+        or label.startswith("sin confirmacion")
+        or label.startswith("constantes")
+    )
+
+
+def register_pending_confirmation(
+    alert: EmergencyAlertCreate, deliveries: list[tuple[CareContact, AlertDelivery]],
+) -> None:
+    """KAN-258: guarda el aviso hasta que un familiar confirme por WhatsApp."""
+    if not deliveries or _is_test_or_followup_alert(alert):
+        return
+    contacts = [contact for contact, delivery in deliveries if delivery.message_id]
+    if not contacts:
+        return
+    entry = {
+        "created_at": now(),
+        "contacts": contacts,
+        "alert_type": alert.alert_type or ALERT_KIND_LABELS.get(alert.kind, alert.kind),
+        "latitude": alert.latitude,
+        "longitude": alert.longitude,
+        "location_accuracy_meters": alert.location_accuracy_meters,
+        "location_source": alert.location_source,
+        "location_recorded_at": alert.location_recorded_at,
+        "escalated": False,
+    }
+    with _PENDING_CONFIRMATIONS_LOCK:
+        _PENDING_CONFIRMATIONS[uuid4().hex] = entry
+
+
+def confirm_pending_alerts(contact: CareContact) -> bool:
+    """Un mensaje del familiar cuenta como confirmación: se cancela el escalado."""
+    confirmed = False
+    with _PENDING_CONFIRMATIONS_LOCK:
+        for key in list(_PENDING_CONFIRMATIONS):
+            entry = _PENDING_CONFIRMATIONS[key]
+            if any(item.id == contact.id for item in entry["contacts"]):
+                del _PENDING_CONFIRMATIONS[key]
+                confirmed = True
+    if confirmed:
+        print(f"Family confirmation received from {contact.display_name}", flush=True)
+    return confirmed
+
+
+def check_pending_confirmations() -> None:
+    """KAN-258: si nadie confirma en el plazo, se escala el aviso al 112."""
+    moment = now()
+    expired: list[dict] = []
+    with _PENDING_CONFIRMATIONS_LOCK:
+        for entry in _PENDING_CONFIRMATIONS.values():
+            if entry.get("escalated"):
+                continue
+            if moment - entry["created_at"] >= CONFIRMATION_TIMEOUT:
+                entry["escalated"] = True
+                expired.append(entry)
+    for entry in expired:
+        minutes = max(1, int((moment - entry["created_at"]).total_seconds() // 60))
+        contacts = entry["contacts"]
+        alert = EmergencyAlertCreate(
+            kind="hazard",
+            alert_type="Sin confirmación: aviso al 112",
+            spoken_message="No he recibido confirmación. Llamad al 112 ahora.",
+            context=(
+                f"No he recibido confirmación del aviso de {entry['alert_type']} "
+                f"enviado hace {minutes_label(minutes)}."
+            ),
+            explicit_help_request=True,
+            detected_by="Faro",
+            latitude=entry["latitude"], longitude=entry["longitude"],
+            location_accuracy_meters=entry["location_accuracy_meters"],
+            location_source=entry["location_source"],
+            location_recorded_at=entry["location_recorded_at"],
+        )
+        send_alert_to_contacts(contacts, alert, track_confirmation=False)
+        try:
+            repository.add_event(EventCreate(
+                kind="hazard", summary=f"Escalado a 112: sin confirmación del aviso de {entry['alert_type']}",
+                source="backend", severity="urgent",
+                metadata={"escalation": True, "alert_type": entry["alert_type"]},
+            ))
+        except Exception as error:  # noqa: BLE001
+            print(f"Escalation event failed: {error}", flush=True)
+        print(f"Escalated to 112 message sent ({entry['alert_type']}, {minutes} min)", flush=True)
+        with _PENDING_CONFIRMATIONS_LOCK:
+            for key, value in list(_PENDING_CONFIRMATIONS.items()):
+                if value is entry:
+                    del _PENDING_CONFIRMATIONS[key]
+
+
 def send_alert_to_contacts(
     contacts: list[CareContact], alert: EmergencyAlertCreate, image: Optional[bytes] = None,
+    track_confirmation: bool = True,
 ) -> tuple[list[tuple[CareContact, AlertDelivery]], list[str]]:
     deliveries: list[tuple[CareContact, AlertDelivery]] = []
     failures: list[str] = []
@@ -2971,7 +3317,117 @@ def send_alert_to_contacts(
             failures.append(f"{contact.display_name}:{error}")
         except Exception as error:  # noqa: BLE001 - un fallo de un contacto no debe tumbar el tick
             failures.append(f"{contact.display_name}:{type(error).__name__}:{error}")
+    if track_confirmation:
+        register_pending_confirmation(alert, deliveries)
+    if deliveries and not alert.spoken_message.strip().lower().startswith("prueba de aviso"):
+        try:
+            _schedule_vitals_followup(deliveries, image)
+        except Exception as error:  # noqa: BLE001
+            print(f"Vitals followup scheduling failed: {error}", flush=True)
     return deliveries, failures
+
+
+def current_alert_location_fields() -> dict:
+    """Ubicacion mas reciente para adjuntar a cualquier aviso (activa, movil o domicilio)."""
+    latitude = longitude = accuracy = None
+    source = recorded_at = tracking_url = None
+    try:
+        location, tracking_url = active_alert_location()
+    except Exception:  # noqa: BLE001
+        location = None
+    if location is not None:
+        latitude, longitude = location.latitude, location.longitude
+        accuracy, source, recorded_at = (
+            location.accuracy_meters, location.source, location.recorded_at,
+        )
+    else:
+        recent = recent_device_location()
+        if recent is not None:
+            latitude, longitude = recent["latitude"], recent["longitude"]
+            recorded_at = recent["recorded_at"]
+            accuracy = recent["accuracy_meters"]
+            source = ("gps" if recorded_at is not None
+                      and now() - recorded_at <= LOCATION_ANSWER_FRESH_AGE else "last_known")
+        else:
+            profile = repository.get_patient_profile()
+            home = profile.home_address if profile else None
+            if home is not None and home.latitude is not None and home.longitude is not None:
+                latitude, longitude = home.latitude, home.longitude
+                source, recorded_at = "last_known", now()
+    return {
+        "latitude": latitude, "longitude": longitude,
+        "location_accuracy_meters": accuracy, "location_source": source,
+        "location_recorded_at": recorded_at, "tracking_url": tracking_url,
+    }
+
+
+def latest_camera_frame(max_age: timedelta = timedelta(minutes=10)) -> Optional[bytes]:
+    """Ultima foto guardada del ojo (Tapo), si es reciente."""
+    with _camera_eye_lock:
+        image = _camera_eye.get("image")
+        captured = _camera_eye.get("captured_at")
+    if isinstance(image, bytes) and image and captured is not None and now() - captured <= max_age:
+        return image
+    return None
+
+
+def _send_vitals_followup(
+    contacts: list[CareContact], note: str, fallback_image: Optional[bytes] = None,
+) -> None:
+    """KAN-256: segundo WhatsApp con las constantes, la foto mas reciente y la ubicacion actual."""
+    body = note.strip()
+    if body.lower().startswith("constantes del reloj:"):
+        body = body.split(":", 1)[1].strip()
+    alert = EmergencyAlertCreate(
+        kind="hazard",
+        alert_type="Constantes del reloj",
+        spoken_message=body,
+        explicit_help_request=False,
+        detected_by="Reloj (pulso y oxígeno)",
+        **current_alert_location_fields(),
+    )
+    frame = latest_camera_frame() or fallback_image
+    for contact in contacts:
+        try:
+            delivery = alert_provider.send(contact, alert, image=frame)
+            print(
+                f"Vitals followup sent to {contact.display_name} "
+                f"(canal={delivery.channel}, foto={delivery.photo_status}, id={delivery.message_id})",
+                flush=True,
+            )
+        except Exception as error:  # noqa: BLE001 - un fallo no debe tumbar el aviso principal
+            print(f"Vitals followup failed for {contact.display_name}: {error}", flush=True)
+
+
+def _schedule_vitals_followup(
+    deliveries: list[tuple[CareContact, AlertDelivery]], image: Optional[bytes] = None,
+) -> None:
+    """KAN-247/KAN-255/KAN-256: mensaje de constantes con foto y ubicacion.
+
+    El aviso principal ya lleva la ultima medicion; cuando el reloj mide de verdad se
+    envia un mensaje nuevo con las constantes frescas, la foto mas reciente (o la del
+    aviso si no hay otra) y la ubicacion actualizada.
+    """
+    contacts = [contact for contact, delivery in deliveries if delivery.message_id]
+    if not contacts:
+        return
+    data = stored_health_vitals()
+    measured = data.get("measured_at") if data else None
+    fresh = measured is not None and (now() - measured) <= timedelta(minutes=15)
+    # El aviso principal ya lleva las constantes con su antiguedad (KAN-255).
+    # Solo se deja pendiente una actualizacion si el dato no era reciente.
+    if fresh:
+        _PENDING_VITALS_FOLLOWUP.clear()
+        return
+    _PENDING_VITALS_FOLLOWUP.clear()
+    _PENDING_VITALS_FOLLOWUP.update({
+        "contacts": contacts, "created_at": now(), "sent_measured_at": measured,
+        "image": image,
+    })
+    try:
+        create_measure_request("alert-followup")
+    except Exception as error:  # noqa: BLE001
+        print(f"Vitals followup measure request failed: {error}", flush=True)
 
 
 FAMILY_ALERT_PATTERNS: dict[str, str] = {
@@ -3032,6 +3488,7 @@ def maybe_send_family_alert(event: Event) -> Optional[dict]:
     repository.last_auto_alert[trigger_key] = now()
     alert_request = resolve_alert_location(EmergencyAlertCreate(
         kind=alert_kind, spoken_message=alert_message, explicit_help_request=False,
+        detected_by=("Gafas" if event.source == "glasses" else "Móvil" if event.source == "phone" else "Faro"),
     ))
     deliveries, failures = send_alert_to_contacts(contacts, alert_request)
     status = "sent" if any(delivery.message_id for _, delivery in deliveries) else (
@@ -3150,6 +3607,41 @@ def download_faro_puente_app() -> FileResponse:
     return _download_apk("faro-puente.apk", "Faro-Puente.apk")
 
 
+PRIVACY_HTML = """<!doctype html>
+<html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Política de privacidad · Faro da Memoria</title>
+<style>body{font-family:system-ui,sans-serif;max-width:760px;margin:40px auto;padding:0 20px;line-height:1.55;color:#0B2E59}h1,h2{color:#0064E0}</style>
+</head><body>
+<h1>Política de privacidad · Faro da Memoria</h1>
+<p>Última actualización: 1 de diciembre de 2026.</p>
+<h2>Responsable</h2>
+<p>Faro da Memoria. Contacto: <a href="mailto:farodamemoria@gmail.com">farodamemoria@gmail.com</a>.</p>
+<h2>Datos que trata Faro</h2>
+<ul>
+<li>Nombre y teléfono de la persona cuidada y de su red familiar o de cuidadores.</li>
+<li>Ubicación del móvil (GPS y última posición conocida).</li>
+<li>Imágenes de las cámaras: gafas, móvil y cámara Ojo Tapo.</li>
+<li>Constantes del reloj inteligente: pulso y oxigenación.</li>
+<li>Conversaciones con Faro y avisos enviados a la familia.</li>
+</ul>
+<h2>Para qué se usan</h2>
+<p>Prestar el servicio de acompañamiento, responder a la familia y enviar avisos de seguridad (caídas, fuego, salidas de casa, constantes fuera de rango). No se usan para publicidad ni se ceden a terceros ajenos al servicio.</p>
+<h2>Proveedores necesarios</h2>
+<p>Para funcionar, Faro se apoya en Meta WhatsApp (envío y recepción de mensajes), Amazon Web Services (almacenamiento y reconocimiento de imágenes), Google Gemini y DeepSeek (texto y voz). Cada proveedor recibe solo los datos necesarios para su función.</p>
+<h2>Conservación y derechos</h2>
+<p>Los datos se conservan mientras el servicio esté activo. Puede solicitar acceso, rectificación o supresión escribiendo a <a href="mailto:farodamemoria@gmail.com">farodamemoria@gmail.com</a>.</p>
+<h2>Consentimiento</h2>
+<p>El servicio se activa con el consentimiento de la persona cuidada y de su familia, y puede retirarse en cualquier momento.</p>
+</body></html>"""
+
+
+@app.get("/privacidad", include_in_schema=False)
+def privacy_policy() -> HTMLResponse:
+    """KAN-89: politica de privacidad publica (requisito de Meta para publicar la app)."""
+    return HTMLResponse(PRIVACY_HTML)
+
+
 @app.get("/download/faro-familia.apk", include_in_schema=False)
 def download_faro_familia_app() -> FileResponse:
     return _download_apk("faro-familia.apk", "Faro-Familia.apk")
@@ -3195,7 +3687,10 @@ def version() -> dict[str, object]:
             "separate_patient_profile": True,
             "care_network_management": True,
             "family_conversation": True,
-            "family_ai": bool(os.getenv("AURA_OPENAI_API_KEY") or os.getenv("OPENAI_API_KEY")),
+            "family_ai": bool(
+        os.getenv("DEEPSEEK_API_KEY") or os.getenv("GEMINI_API_KEY")
+        or os.getenv("AURA_OPENAI_API_KEY") or os.getenv("OPENAI_API_KEY")
+    ),
         },
     }
 
@@ -3480,6 +3975,16 @@ def distance_meters(latitude_a: float, longitude_a: float, latitude_b: float, lo
     return radius * 2 * math.atan2(math.sqrt(haversine), math.sqrt(1 - haversine))
 
 
+def nearest_known_place(latitude: float, longitude: float) -> Optional[tuple[Place, float]]:
+    """KAN-183: sitio conocido mas cercano dentro de su radio."""
+    best: Optional[tuple[Place, float]] = None
+    for place in repository.places.values():
+        distance = distance_meters(latitude, longitude, place.latitude, place.longitude)
+        if distance <= place.radius_meters and (best is None or distance < best[1]):
+            best = (place, distance)
+    return best
+
+
 _GEOCODE_CACHE: dict[tuple[int, int], tuple[datetime, str]] = {}
 
 
@@ -3573,6 +4078,17 @@ def location_answer_for_point(
             place_label=home_label, distance_meters=round(distance, 1) if distance is not None else None,
             accuracy_meters=accuracy_meters, age_seconds=age_seconds,
             location_source=source,
+        )
+    known = nearest_known_place(latitude, longitude)
+    if known is not None:
+        known_place, known_distance = known
+        message = (prefix + f"estabas en {known_place.name}." if prefix
+                   else f"Estás en {known_place.name}.")
+        return LocationAnswer(
+            status="last_known" if (stale or source == "last_known") else "coordinates_available",
+            message=message + approximate_note,
+            place_label=known_place.name, distance_meters=round(known_distance, 1),
+            accuracy_meters=accuracy_meters, age_seconds=age_seconds, location_source=source,
         )
     place = reverse_geocode(latitude, longitude)
     if place:
@@ -3825,11 +4341,48 @@ class HealthVitalsSubmission(BaseModel):
     heart_rate_bpm: Optional[int] = Field(default=None, ge=20, le=250)
     oxygen_percent: Optional[float] = Field(default=None, ge=50, le=100)
     steps_today: Optional[int] = Field(default=None, ge=0, le=200000)
+    distance_meters_today: Optional[float] = Field(default=None, ge=0, le=100000)
+    calories_today: Optional[float] = Field(default=None, ge=0, le=50000)
+    sleep_minutes_last_night: Optional[int] = Field(default=None, ge=0, le=1440)
     measured_at: Optional[datetime] = None
     source: str = Field(default="watch", max_length=40)
 
 
 _LAST_HEALTH_VITALS: dict = {}
+_SOURCE_HEARTBEATS: dict[str, datetime] = {}
+_SOURCE_BATTERY: dict[str, int] = {}
+
+
+def _load_source_heartbeats() -> None:
+    """Recupera los latidos y baterias persistidos tras un reinicio del backend."""
+    if _SOURCE_HEARTBEATS:
+        return
+    persisted = repository.get_source_heartbeats() or {}
+    for source, value in persisted.items():
+        parsed = _parse_location_datetime(value)
+        if parsed is not None:
+            _SOURCE_HEARTBEATS[source] = parsed
+    for source, value in (repository.get_source_batteries() or {}).items():
+        try:
+            _SOURCE_BATTERY[str(source)] = max(0, min(100, int(value)))
+        except (TypeError, ValueError):
+            continue
+
+
+def remember_source_heartbeat(
+    source: str, moment: Optional[datetime] = None, battery: Optional[int] = None
+) -> None:
+    moment = moment or now()
+    _SOURCE_HEARTBEATS[source] = moment
+    try:
+        repository.save_source_heartbeats(
+            {key: value.isoformat() for key, value in _SOURCE_HEARTBEATS.items()}
+        )
+        if battery is not None:
+            _SOURCE_BATTERY[source] = max(0, min(100, int(battery)))
+            repository.save_source_batteries(dict(_SOURCE_BATTERY))
+    except Exception as error:
+        print(f"Source heartbeats not persisted: {error}", flush=True)
 
 
 def stored_health_vitals() -> Optional[dict]:
@@ -3854,6 +4407,9 @@ def remember_health_vitals(submission: HealthVitalsSubmission) -> dict:
         "heart_rate_bpm": submission.heart_rate_bpm,
         "oxygen_percent": submission.oxygen_percent,
         "steps_today": submission.steps_today,
+        "distance_meters_today": submission.distance_meters_today,
+        "calories_today": submission.calories_today,
+        "sleep_minutes_last_night": submission.sleep_minutes_last_night,
         "source": submission.source,
     }
     persisted = {
@@ -3865,11 +4421,104 @@ def remember_health_vitals(submission: HealthVitalsSubmission) -> dict:
     _LAST_HEALTH_VITALS.update({
         **payload, "measured_at": measured_at, "stored_at": stored_at,
     })
+    # KAN-247: cada envio de constantes confirma que el movil sigue conectado.
+    remember_source_heartbeat("phone", stored_at)
     try:
         repository.save_health_vitals(persisted)
     except Exception as error:
         print(f"Health vitals not persisted: {error}", flush=True)
+    _check_vitals_alert(persisted)
+    _maybe_send_pending_vitals_followup(persisted)
     return {"success": True, **persisted}
+
+
+_LAST_VITALS_ALERT: dict[str, datetime] = {}
+VITALS_ALERT_COOLDOWN = timedelta(minutes=30)
+HEART_RATE_LOW = 45
+HEART_RATE_HIGH = 120
+OXYGEN_LOW = 90.0
+
+
+def _check_vitals_alert(persisted: dict) -> None:
+    """KAN-249: avisa a la familia si el pulso o el oxigeno se salen de rango."""
+    measured = _parse_location_datetime(persisted.get("measured_at"))
+    if measured is None or now() - measured > timedelta(minutes=15):
+        return
+    alerts: list[tuple[str, str]] = []
+    heart = persisted.get("heart_rate_bpm")
+    if heart is not None:
+        value = int(heart)
+        if value < HEART_RATE_LOW or value > HEART_RATE_HIGH:
+            alerts.append(("heart_rate", f"pulso {value} lpm"))
+    oxygen = persisted.get("oxygen_percent")
+    if oxygen is not None:
+        value = float(oxygen)
+        if value < OXYGEN_LOW:
+            alerts.append(("oxygen", f"oxígeno {value:.0f} %"))
+    if not alerts:
+        return
+    contacts = enabled_alert_contacts()
+    if not contacts:
+        return
+    age = int(max(0.0, (now() - measured).total_seconds() // 60))
+    for key, text in alerts:
+        previous = _LAST_VITALS_ALERT.get(key)
+        if previous and now() - previous < VITALS_ALERT_COOLDOWN:
+            continue
+        _LAST_VITALS_ALERT[key] = now()
+        message = f"Constantes del reloj fuera de rango: {text} (hace {age} min). Revisa a la persona."
+        alert = EmergencyAlertCreate(
+            kind="hazard",
+            alert_type="Constantes fuera de rango",
+            spoken_message=message,
+            explicit_help_request=False,
+            detected_by="Reloj (pulso y oxígeno)",
+        )
+        for contact in contacts:
+            try:
+                alert_provider.send(contact, alert)
+            except Exception as error:  # noqa: BLE001 - un contacto no debe tumbar el aviso
+                print(f"Vitals alert failed for {contact.display_name}: {error}", flush=True)
+        try:
+            repository.add_event(EventCreate(
+                kind="hazard",
+                summary=message,
+                source="phone",
+                severity="urgent",
+                metadata={"vitals_alert": key, "heart_rate_bpm": persisted.get("heart_rate_bpm"),
+                          "oxygen_percent": persisted.get("oxygen_percent")},
+            ))
+        except Exception as error:  # noqa: BLE001
+            print(f"Vitals alert event failed: {error}", flush=True)
+        print(f"Vitals alert sent: {text}", flush=True)
+
+
+def _maybe_send_pending_vitals_followup(persisted: dict) -> None:
+    """KAN-251/KAN-255: envia una actualizacion cuando el reloj mide de verdad."""
+    pending = _PENDING_VITALS_FOLLOWUP
+    if not pending:
+        return
+    created = _parse_location_datetime(pending.get("created_at"))
+    measured = _parse_location_datetime(persisted.get("measured_at"))
+    if created is None or measured is None:
+        return
+    if now() - created > timedelta(minutes=30):
+        pending.clear()
+        return
+    if now() - measured > timedelta(minutes=15):
+        return
+    if measured < created - timedelta(minutes=2):
+        return
+    sent_measured = _parse_location_datetime(pending.get("sent_measured_at"))
+    if sent_measured is not None and measured <= sent_measured + timedelta(minutes=5):
+        return
+    contacts = pending.get("contacts") or []
+    fallback_image = pending.get("image")
+    note = health_vitals_note()
+    pending.clear()
+    if contacts and note:
+        _send_vitals_followup(contacts, note, fallback_image)
+        print("Vitals update sent (nueva medicion del reloj, foto y ubicacion)", flush=True)
 
 
 def health_vitals_note() -> str:
@@ -3921,11 +4570,99 @@ def get_health_vitals(authorization: Optional[str] = Header(default=None)) -> di
         "heart_rate_bpm": data.get("heart_rate_bpm"),
         "oxygen_percent": data.get("oxygen_percent"),
         "steps_today": data.get("steps_today"),
+        "distance_meters_today": data.get("distance_meters_today"),
+        "calories_today": data.get("calories_today"),
+        "sleep_minutes_last_night": data.get("sleep_minutes_last_night"),
         "source": data.get("source"),
         "measured_at": measured.isoformat() if measured else None,
         "age_minutes": age_minutes,
         "note": health_vitals_note().strip(),
     }
+
+
+_MEASURE_REQUESTS: dict[str, dict] = {}
+_PENDING_VITALS_FOLLOWUP: dict = {}
+
+
+def create_measure_request(source: str = "portal") -> dict:
+    """Crea una peticion de medicion que ejecutara el agente local por USB."""
+    request_id = uuid4().hex
+    _MEASURE_REQUESTS[request_id] = {
+        "id": request_id,
+        "status": "pending",
+        "source": source,
+        "created_at": now().isoformat(),
+        "finished_at": None,
+    }
+    cutoff = now() - timedelta(hours=1)
+    for key, item in list(_MEASURE_REQUESTS.items()):
+        created = _parse_location_datetime(item.get("created_at"))
+        if created is not None and created < cutoff:
+            _MEASURE_REQUESTS.pop(key, None)
+    return _MEASURE_REQUESTS[request_id]
+
+
+class MeasureRequest(BaseModel):
+    """Peticion de medicion al reloj (la ejecuta el agente local por USB)."""
+    source: str = Field(default="portal", max_length=40)
+
+
+@app.post("/v1/health/measure")
+def request_health_measure(
+    request: MeasureRequest = MeasureRequest(),
+    authorization: Optional[str] = Header(default=None),
+) -> dict:
+    require_auth(authorization)
+    request_id = uuid4().hex
+    _MEASURE_REQUESTS[request_id] = {
+        "id": request_id,
+        "status": "pending",
+        "source": request.source,
+        "created_at": now().isoformat(),
+        "finished_at": None,
+    }
+    # Limpia peticiones antiguas para que no crezca sin control.
+    cutoff = now() - timedelta(hours=1)
+    for key, item in list(_MEASURE_REQUESTS.items()):
+        created = _parse_location_datetime(item.get("created_at"))
+        if created is not None and created < cutoff:
+            _MEASURE_REQUESTS.pop(key, None)
+    return _MEASURE_REQUESTS[request_id]
+
+
+@app.get("/v1/health/measure/pending")
+def pending_health_measure(authorization: Optional[str] = Header(default=None)) -> dict:
+    require_auth(authorization)
+    for item in sorted(_MEASURE_REQUESTS.values(), key=lambda entry: entry["created_at"]):
+        if item.get("status") == "pending":
+            return item
+    return {"id": None, "status": "idle"}
+
+
+@app.get("/v1/health/measure/{request_id}")
+def health_measure_status(
+    request_id: str, authorization: Optional[str] = Header(default=None)
+) -> dict:
+    require_auth(authorization)
+    item = _MEASURE_REQUESTS.get(request_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Medición no encontrada")
+    return item
+
+
+@app.post("/v1/health/measure/{request_id}/done")
+def finish_health_measure(
+    request_id: str,
+    success: bool = True,
+    authorization: Optional[str] = Header(default=None),
+) -> dict:
+    require_auth(authorization)
+    item = _MEASURE_REQUESTS.get(request_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Medición no encontrada")
+    item["status"] = "done" if success else "failed"
+    item["finished_at"] = now().isoformat()
+    return item
 
 
 def resolve_alert_location(alert: EmergencyAlertCreate) -> EmergencyAlertCreate:
@@ -4039,8 +4776,43 @@ class VoiceIntentResult(BaseModel):
     acoustic: Optional[dict] = None
 
 
+def gemini_transcribe_audio(data: bytes, mime_type: str) -> Optional[str]:
+    """KAN-251: transcripcion de notas de voz con Gemini (el servidor no tiene clave de OpenAI)."""
+    key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not key:
+        return None
+    model = os.getenv("AURA_TRANSCRIBE_GEMINI_MODEL", "gemini-flash-lite-latest")
+    payload = json.dumps({
+        "contents": [{"role": "user", "parts": [
+            {"text": (
+                "Transcribe literalmente este audio en español o gallego. "
+                "Devuelve solo el texto dicho, sin comentarios ni etiquetas."
+            )},
+            {"inline_data": {"mime_type": mime_type, "data": base64.b64encode(data).decode("ascii")}},
+        ]}],
+        "generationConfig": {"maxOutputTokens": 300, "temperature": 0.0},
+    }).encode("utf-8")
+    request = urllib.request.Request(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}",
+        data=payload, method="POST", headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=45) as response:
+        result = json.loads(response.read())
+    parts = ((result.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+    text = "".join(str(part.get("text", "")) for part in parts).strip()
+    return text or None
+
+
 def transcribe_audio(data: bytes, filename: str = "command.wav") -> Optional[str]:
-    """Transcribe a short glasses-audio clip with OpenAI (es/gl) using multipart."""
+    """Transcribe un audio corto: primero Gemini y, si hay clave, OpenAI Whisper."""
+    audio_type = "audio/ogg" if filename.lower().endswith((".ogg", ".opus")) else "audio/wav"
+    try:
+        gemini_text = gemini_transcribe_audio(data, audio_type)
+    except Exception as error:  # noqa: BLE001 - sin cuota o sin red se cae a OpenAI
+        logging.getLogger("aura.audio").warning("Gemini transcribe fallo: %s", error)
+        gemini_text = None
+    if gemini_text:
+        return gemini_text
     api_key = os.getenv("AURA_OPENAI_API_KEY") or os.getenv("OPENAI_API_KEY")
     if not api_key:
         return None
@@ -4056,7 +4828,7 @@ def transcribe_audio(data: bytes, filename: str = "command.wav") -> Optional[str
     add_field("language", os.getenv("AURA_TRANSCRIBE_LANGUAGE", "es"))
     parts.append(
         f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\n'
-        "Content-Type: audio/wav\r\n\r\n".encode()
+        f"Content-Type: {audio_type}\r\n\r\n".encode()
     )
     parts.append(data)
     parts.append(b"\r\n")
@@ -4142,7 +4914,10 @@ async def voice_intent(
     alert_status = None
     contacts = enabled_alert_contacts()
     if contacts:
-        alert = EmergencyAlertCreate(kind=kind, spoken_message=message, explicit_help_request=True)
+        alert = EmergencyAlertCreate(
+        kind=kind, spoken_message=message, explicit_help_request=True,
+        detected_by="Gafas",
+    )
         deliveries, _ = send_alert_to_contacts(contacts, alert)
         alert_status = "sent" if any(delivery.message_id for _, delivery in deliveries) else "test_mode"
     else:
@@ -4176,6 +4951,8 @@ def reset_cooldowns(authorization: Optional[str] = Header(default=None)) -> dict
     with _camera_hazard_lock:
         cleared_hazards = len(_camera_hazard_last)
         _camera_hazard_last.clear()
+        _CAMERA_HAZARD_HISTORY.clear()
+    _CAMERA_LAST_SIGNATURE.update({"signature": None, "at": None})
     return {"status": "ok", "cleared": cleared, "camera_hazards": cleared_hazards}
 
 
@@ -4369,14 +5146,22 @@ def purge_pending_exercises(
 
 
 @app.post("/v1/alerts/test")
-def test_family_alert(authorization: Optional[str] = Header(default=None)) -> dict:
+def test_family_alert(
+    followup: bool = False, authorization: Optional[str] = Header(default=None)
+) -> dict:
     """Send a test WhatsApp alert to the care network and report the provider result."""
     require_auth(authorization)
     contacts = enabled_alert_contacts()
     if not contacts:
         raise HTTPException(status_code=409, detail="No hay contactos de cuidado con WhatsApp activado")
+    message = (
+        "Aviso de prueba de Faro da Memoria."
+        if followup
+        else "Prueba de aviso de Faro da Memoria."
+    )
     deliveries, failures = send_alert_to_contacts(contacts, EmergencyAlertCreate(
-        kind="hazard", spoken_message="Prueba de aviso de Faro da Memoria.", explicit_help_request=False,
+        kind="hazard", alert_type="Aviso de prueba", spoken_message=message,
+        explicit_help_request=False, detected_by="Prueba",
     ))
     return {
         "provider": type(alert_provider).__name__,
@@ -4390,7 +5175,119 @@ def test_family_alert(authorization: Optional[str] = Header(default=None)) -> di
     }
 
 
+@app.post("/v1/alerts/vitals-followup/test")
+def test_vitals_followup(authorization: Optional[str] = Header(default=None)) -> dict:
+    """KAN-256: prueba en proceso el mensaje de constantes con foto y ubicacion."""
+    require_auth(authorization)
+    contacts = enabled_alert_contacts()
+    if not contacts:
+        raise HTTPException(status_code=409, detail="No hay contactos de cuidado con WhatsApp activado")
+    note = health_vitals_note()
+    if not note.strip():
+        raise HTTPException(status_code=409, detail="No hay constantes del reloj disponibles")
+    frame = latest_camera_frame()
+    _send_vitals_followup(contacts, note, frame)
+    return {
+        "provider": type(alert_provider).__name__,
+        "contacts": len(contacts),
+        "photo_sent": bool(frame),
+        "note": note.strip(),
+        "detected_by": "Reloj (pulso y oxígeno)",
+    }
+
+
 WHATSAPP_VERIFY_TOKEN = os.getenv("AURA_WHATSAPP_VERIFY_TOKEN", "faro-whatsapp-verify")
+
+
+WHATSAPP_REPLY_FALLBACK = (
+    "Soy Faro, el asistente de la persona que cuidáis. Ahora mismo no puedo consultar el "
+    "historial completo; el aviso ya os ha llegado. Podéis preguntarme otra vez en unos minutos."
+)
+WHATSAPP_NON_TEXT_REPLY = (
+    "Soy Faro. De momento solo puedo leer mensajes escritos: contadme con texto qué queréis "
+    "saber y os responderé con lo que ha pasado hoy."
+)
+WHATSAPP_VOICE_FAILED_REPLY = (
+    "Soy Faro. He recibido tu nota de voz pero no he podido escucharla bien. "
+    "¿Me lo escribes en un mensaje de texto, por favor?"
+)
+
+
+def care_contact_by_phone(phone_digits: str) -> Optional[CareContact]:
+    target = phone_digits if phone_digits.startswith("+") else f"+{phone_digits}"
+    for contact in repository.care_contacts.values():
+        if contact.phone_e164 == target or contact.alternate_phone_e164 == target:
+            return contact
+    return None
+
+
+def answer_whatsapp_message(phone_digits: str, text: str) -> None:
+    """KAN-251: responde por WhatsApp a las preguntas del familiar que acaba de escribir."""
+    contact = care_contact_by_phone(phone_digits)
+    if contact is None:
+        print(f"WhatsApp inbound ignored from unknown number {phone_digits}", flush=True)
+        return
+    confirmed = confirm_pending_alerts(contact)
+    conversation_id = f"whatsapp:{contact.phone_e164}"
+    reply = ""
+    try:
+        reply = family_answer(text, conversation_id, "es").answer.strip()
+    except Exception as error:  # noqa: BLE001 - nunca dejar al familiar sin contestacion
+        print(f"WhatsApp family answer failed for {contact.display_name}: {error}", flush=True)
+    if not reply:
+        reply = WHATSAPP_REPLY_FALLBACK
+    if confirmed:
+        # KAN-258: contestar al aviso cuenta como confirmacion; se cancela el escalado al 112.
+        reply = f"Gracias por confirmar que lo habéis visto. {reply}".strip()
+    if not isinstance(alert_provider, MetaWhatsAppProvider):
+        print("WhatsApp reply skipped: provider cannot send free text", flush=True)
+        return
+    try:
+        message_id = alert_provider.send_text(contact.phone_e164, reply)
+        print(f"WhatsApp reply sent to {contact.display_name}: {message_id}", flush=True)
+    except Exception as error:  # noqa: BLE001 - un fallo de envio no debe tumbar el webhook
+        print(f"WhatsApp reply failed for {contact.display_name}: {error}", flush=True)
+
+
+def answer_whatsapp_voice(phone_digits: str, media_id: str, mime_type: str) -> None:
+    """KAN-251: transcribe la nota de voz del familiar y la responde como si fuera texto."""
+    contact = care_contact_by_phone(phone_digits)
+    if contact is None:
+        return
+    if not isinstance(alert_provider, MetaWhatsAppProvider):
+        print("WhatsApp voice skipped: provider cannot download media", flush=True)
+        return
+    audio = b""
+    try:
+        audio, mime_type = alert_provider.download_media(media_id)
+    except Exception as error:  # noqa: BLE001
+        print(f"WhatsApp voice download failed for {contact.display_name}: {error}", flush=True)
+    text = ""
+    if audio:
+        extension = ".ogg" if ("ogg" in mime_type or "opus" in mime_type) else ".wav"
+        try:
+            text = (transcribe_audio(audio, f"familiar{extension}") or "").strip()
+        except Exception as error:  # noqa: BLE001
+            print(f"WhatsApp voice transcription failed for {contact.display_name}: {error}", flush=True)
+    if not text:
+        try:
+            alert_provider.send_text(contact.phone_e164, WHATSAPP_VOICE_FAILED_REPLY)
+        except Exception as error:  # noqa: BLE001
+            print(f"WhatsApp voice fallback failed for {contact.display_name}: {error}", flush=True)
+        return
+    print(f"WhatsApp voice from {contact.display_name}: {text[:160]}", flush=True)
+    answer_whatsapp_message(phone_digits, text)
+
+
+def answer_whatsapp_non_text(phone_digits: str) -> None:
+    contact = care_contact_by_phone(phone_digits)
+    if contact is None or not isinstance(alert_provider, MetaWhatsAppProvider):
+        return
+    try:
+        alert_provider.send_text(contact.phone_e164, WHATSAPP_NON_TEXT_REPLY)
+        print(f"WhatsApp guidance sent to {contact.display_name}", flush=True)
+    except Exception as error:  # noqa: BLE001
+        print(f"WhatsApp guidance failed for {contact.display_name}: {error}", flush=True)
 
 
 @app.get("/v1/whatsapp/webhook", include_in_schema=False)
@@ -4402,9 +5299,16 @@ def whatsapp_webhook_verify(request: Request) -> Response:
 
 
 @app.post("/v1/whatsapp/webhook", include_in_schema=False)
-async def whatsapp_webhook(request: Request) -> dict:
+async def whatsapp_webhook(request: Request, background_tasks: BackgroundTasks) -> dict:
+    raw = await request.body()
+    secret = os.getenv("AURA_WHATSAPP_APP_SECRET", "").strip()
+    if secret:
+        expected = "sha256=" + hmac.new(secret.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+        received = request.headers.get("x-hub-signature-256", "")
+        if not hmac.compare_digest(expected, received):
+            raise HTTPException(status_code=403, detail="Invalid webhook signature")
     try:
-        payload = await request.json()
+        payload = json.loads(raw)
     except Exception:
         return {"status": "ignored"}
     for entry in payload.get("entry", []) or []:
@@ -4417,6 +5321,43 @@ async def whatsapp_webhook(request: Request) -> dict:
                     recipient=str(status_item.get("recipient_id", "")),
                     errors=json.dumps(status_item.get("errors", []), ensure_ascii=False),
                 )
+            for message in value.get("messages", []) or []:
+                wamid = str(message.get("id", ""))
+                sender = str(message.get("from", ""))
+                kind = str(message.get("type", ""))
+                if not wamid or not sender:
+                    continue
+                body = ""
+                if kind == "text":
+                    body = str((message.get("text") or {}).get("body", ""))
+                elif kind == "button":
+                    body = str((message.get("button") or {}).get("text", ""))
+                elif kind == "interactive":
+                    interactive = message.get("interactive") or {}
+                    body = str(
+                        (interactive.get("button_reply") or {}).get("title")
+                        or (interactive.get("list_reply") or {}).get("title")
+                        or ""
+                    )
+                elif kind in ("audio", "voice"):
+                    voice = message.get(kind) or {}
+                    media_id = str(voice.get("id", ""))
+                    if not repository.record_whatsapp_inbound(wamid, sender, "[nota de voz]"):
+                        continue
+                    if media_id:
+                        background_tasks.add_task(
+                            answer_whatsapp_voice, sender, media_id,
+                            str(voice.get("mime_type") or "audio/ogg"),
+                        )
+                    else:
+                        background_tasks.add_task(answer_whatsapp_non_text, sender)
+                    continue
+                if not repository.record_whatsapp_inbound(wamid, sender, body):
+                    continue
+                if body.strip():
+                    background_tasks.add_task(answer_whatsapp_message, sender, body)
+                else:
+                    background_tasks.add_task(answer_whatsapp_non_text, sender)
     return {"status": "ok"}
 
 
@@ -4564,6 +5505,7 @@ def handle_safe_zone_alert(
     if contacts:
         deliveries, _ = send_alert_to_contacts(contacts, EmergencyAlertCreate(
             kind="lost", spoken_message=message, explicit_help_request=False,
+            detected_by="Móvil",
             latitude=latitude, longitude=longitude,
         ))
         family_alert_status = (
@@ -4768,6 +5710,7 @@ def record_protective_observation(
             location_included = location is not None
             deliveries, _ = send_alert_to_contacts(contacts, EmergencyAlertCreate(
                 kind="hazard", spoken_message=request.description, explicit_help_request=False,
+                detected_by="Ojo Tapo (micrófono)",
                 latitude=location.latitude if location else None,
                 longitude=location.longitude if location else None,
                 location_accuracy_meters=location.accuracy_meters if location else None,
@@ -4813,7 +5756,29 @@ CAMERA_HAZARD_PROMPT = (
     "Para decir que una puerta está abierta debe verse la puerta entera y el hueco de salida con claridad; "
     "un marco o una esquina no cuentan."
 )
-CAMERA_HAZARD_COOLDOWN = timedelta(minutes=5)
+CAMERA_HAZARD_COOLDOWN = timedelta(minutes=15)
+CAMERA_HAZARD_MAX_PER_HOUR = 3
+CAMERA_STATIC_WINDOW = timedelta(minutes=3)
+CAMERA_STATIC_THRESHOLD = 5.0
+_CAMERA_HAZARD_HISTORY: list[datetime] = []
+_CAMERA_LAST_SIGNATURE: dict = {"signature": None, "at": None}
+
+
+def camera_frame_signature(image: bytes) -> Optional[bytes]:
+    """Huella minima de la escena (32x32 en gris) para no reanalizar lo mismo (KAN-186)."""
+    try:
+        import io
+        from PIL import Image
+        with Image.open(io.BytesIO(image)) as picture:
+            return picture.convert("L").resize((32, 32)).tobytes()
+    except Exception:  # noqa: BLE001 - sin Pillow o imagen rara: se analiza normalmente
+        return None
+
+
+def camera_signature_difference(first: bytes, second: bytes) -> float:
+    if len(first) != len(second) or not first:
+        return 255.0
+    return sum(abs(a - b) for a, b in zip(first, second)) / len(first)
 CAMERA_HAZARD_SPEECH = {
     "dangerous_impact": (
         "¿Te encuentras bien? Te he visto en el suelo. No te levantes deprisa; "
@@ -4890,6 +5855,63 @@ class CameraCaptureRequest(BaseModel):
     note: str = Field(default="", max_length=120)
 
 
+def _rekognition_describe(image_b64: str) -> Optional[str]:
+    """KAN-247: respaldo de vision con AWS Rekognition cuando Gemini no tiene cuota."""
+    try:
+        import base64
+        import boto3
+
+        client = boto3.client("rekognition", region_name=os.getenv("AWS_REGION", "eu-west-1"))
+        response = client.detect_labels(
+            Image={"Bytes": base64.b64decode(image_b64)},
+            MaxLabels=15,
+            MinConfidence=60,
+        )
+        labels = response.get("Labels") or []
+        if not labels:
+            return None
+        # KAN-247: caida por geometria: una persona tumbada ocupa una caja horizontal.
+        person_boxes = []
+        for label in labels:
+            if str(label.get("Name") or "") != "Person":
+                continue
+            for instance in label.get("Instances") or []:
+                box = instance.get("BoundingBox") or {}
+                width = float(box.get("Width") or 0)
+                height = float(box.get("Height") or 0)
+                top = float(box.get("Top") or 0)
+                if width > 0 and height > 0:
+                    person_boxes.append((width, height, top))
+        if person_boxes:
+            width, height, top = max(person_boxes, key=lambda item: item[0] * item[1])
+            ratio = width / max(height, 0.001)
+            if ratio >= 1.25 or (top >= 0.45 and ratio >= 1.0):
+                tags = "Etiquetas de la imagen (AWS Rekognition): " + ", ".join(
+                    f"{label.get('Name')} ({float(label.get('Confidence') or 0):.0f}%)"
+                    for label in labels[:12]
+                )
+                return "PELIGRO: posible caída o persona tumbada en el suelo. " + tags
+        names = [str(label.get("Name") or "") for label in labels[:12]]
+        parts = [
+            f"{label.get('Name')} ({float(label.get('Confidence') or 0):.0f}%)"
+            for label in labels[:12]
+        ]
+        tags = "Etiquetas de la imagen (AWS Rekognition): " + ", ".join(parts)
+        upper = " ".join(names).upper()
+        if any(word in upper for word in ("FIRE", "SMOKE", "FLAME", "BONFIRE", "BBQ", "GRILL", "BARBECUE", "CAMPFIRE")):
+            return "PELIGRO: posible fuego o humo. " + tags
+        if any(word in upper for word in ("BROKEN GLASS", "SHATTER", "GLASS")):
+            return "PELIGRO: posibles cristales rotos. " + tags
+        if any(word in upper for word in ("WATER", "SINK", "FAUCET", "TAP", "PUDDLE")):
+            return "PELIGRO: posible agua corriendo. " + tags
+        if "DOOR" in upper and "OPEN" in upper:
+            return "PELIGRO: posible puerta abierta. " + tags
+        return "SEGURO: " + tags
+    except Exception as error:  # noqa: BLE001 - el respaldo no debe tumbar la camara
+        print(f"Rekognition labels failed: {error}", flush=True)
+        return None
+
+
 def describe_camera_image(image_b64: str, mime_type: str, prompt: str) -> str:
     key = os.getenv("GEMINI_API_KEY", "").strip()
     if not key:
@@ -4927,6 +5949,9 @@ def describe_camera_image(image_b64: str, mime_type: str, prompt: str) -> str:
         text = "".join(str(part.get("text", "")) for part in parts).strip()
         if text:
             return text
+    fallback = _rekognition_describe(image_b64)
+    if fallback:
+        return fallback
     raise RuntimeError(f"Camera vision failed: {last_error}")
 
 
@@ -5090,6 +6115,33 @@ class CameraPatrolConfig(BaseModel):
     vertical: bool = False
     vertical_degrees: int = Field(default=60, ge=10, le=120)
     vertical_step_degrees: int = Field(default=30, ge=10, le=90)
+    # KAN-186: pausa del analisis cuando no hay nadie en casa o por horario.
+    away: bool = False
+    quiet_enabled: bool = False
+    quiet_start: str = Field(default="23:00", pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    quiet_end: str = Field(default="07:00", pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    # KAN-187: sensibilidad acustica que dispara una foto del ojo.
+    sensitivity: str = Field(default="medium", pattern="^(low|medium|high)$")
+
+
+def camera_analysis_paused(patrol: CameraPatrolConfig) -> Optional[str]:
+    """KAN-186: motivo por el que no se gasta IA ahora mismo (None si se puede analizar)."""
+    if patrol.away:
+        return "away"
+    if patrol.quiet_enabled:
+        try:
+            start_hour, start_minute = (int(part) for part in patrol.quiet_start.split(":"))
+            end_hour, end_minute = (int(part) for part in patrol.quiet_end.split(":"))
+        except (AttributeError, ValueError):
+            return None
+        current = now().astimezone(family_zone())
+        minutes_now = current.hour * 60 + current.minute
+        start = start_hour * 60 + start_minute
+        end = end_hour * 60 + end_minute
+        inside = (start <= minutes_now or minutes_now < end) if start > end else (start <= minutes_now < end)
+        if inside:
+            return "quiet_hours"
+    return None
 
 
 def load_camera_patrol() -> CameraPatrolConfig:
@@ -5181,6 +6233,33 @@ def check_camera_hazard(
     mime_type = request.mime_type if request.mime_type.startswith("image/") else "image/jpeg"
     _LAST_CAMERA_FRAME["at"] = now()
     patrol = load_camera_patrol()
+    pause_reason = camera_analysis_paused(patrol)
+    if pause_reason:
+        return {
+            "hazard": False,
+            "verdict": "Análisis en pausa (nadie en casa o fuera de horario)",
+            "family_alert_status": None,
+            "evidence_key": None,
+            "skipped": pause_reason,
+        }
+    # KAN-186/KAN-252: si la escena no ha cambiado, no se gasta IA ni se repiten avisos.
+    signature = camera_frame_signature(image)
+    if signature is not None:
+        previous_signature = _CAMERA_LAST_SIGNATURE.get("signature")
+        previous_at = _CAMERA_LAST_SIGNATURE.get("at")
+        if (
+            isinstance(previous_signature, bytes) and previous_at is not None
+            and now() - previous_at < CAMERA_STATIC_WINDOW
+            and camera_signature_difference(previous_signature, signature) < CAMERA_STATIC_THRESHOLD
+        ):
+            return {
+                "hazard": False,
+                "verdict": "Sin cambios en la escena: no se reanaliza",
+                "family_alert_status": None,
+                "evidence_key": None,
+                "skipped": "static",
+            }
+        _CAMERA_LAST_SIGNATURE.update({"signature": signature, "at": now()})
     _, within_budget = bump_camera_usage(patrol.daily_budget)
     if not within_budget:
         return {
@@ -5280,6 +6359,7 @@ def evaluate_camera_intruder(
             ),
             context=context,
             explicit_help_request=False,
+            detected_by="Ojo Tapo (cámara)",
         )
     )
     contacts = enabled_alert_contacts()
@@ -5332,6 +6412,18 @@ def process_camera_hazard(image: bytes, verdict: str) -> dict:
                 "family_alert_status": "dedup", "evidence_key": evidence_key,
                 "spoken": CAMERA_HAZARD_SPEECH.get(kind, CAMERA_HAZARD_SPEECH["dangerous_impact"]),
             }
+        recent_alerts = [
+            moment for moment in _CAMERA_HAZARD_HISTORY
+            if checked_at - moment < timedelta(hours=1)
+        ]
+        _CAMERA_HAZARD_HISTORY[:] = recent_alerts
+        if len(recent_alerts) >= CAMERA_HAZARD_MAX_PER_HOUR:
+            return {
+                "hazard": True, "kind": kind, "verdict": verdict[:400],
+                "family_alert_status": "rate_limited", "evidence_key": evidence_key,
+                "spoken": CAMERA_HAZARD_SPEECH.get(kind, CAMERA_HAZARD_SPEECH["dangerous_impact"]),
+            }
+        recent_alerts.append(checked_at)
         _camera_hazard_last[kind] = checked_at
     typology = CAMERA_HAZARD_TYPOLOGY.get(kind, "peligro")
     detalle = verdict.strip()
@@ -5381,6 +6473,7 @@ def process_camera_hazard(image: bytes, verdict: str) -> dict:
                 spoken_message=spoken_text,
                 context=message,
                 explicit_help_request=False,
+                detected_by="Ojo Tapo (cámara)",
                 latitude=latitude,
                 longitude=longitude,
                 location_accuracy_meters=accuracy,
@@ -5445,6 +6538,17 @@ def upload_camera_frame(
     is_watch = request.reason == "watch" or str(request.request_id or "").startswith("watch-")
     _LAST_CAMERA_FRAME["at"] = now()
     patrol = load_camera_patrol()
+    pause_reason = camera_analysis_paused(patrol)
+    capture_requested = bool(request.request_id) and request.request_id == _camera_capture.get("request_id")
+    if pause_reason and not capture_requested:
+        # KAN-186: nadie en casa o fuera de horario -> solo preview, sin gastar IA.
+        evidence_key = store_camera_evidence(image, "preview")
+        camera_eye_store(image, mime_type, None, False, None, evidence_key, request.request_id)
+        return {
+            "ok": True, "captured_at": now().isoformat(), "description": None,
+            "hazard": False, "skipped": pause_reason, "evidence_key": evidence_key,
+            "reason": "watch" if is_watch else "demand",
+        }
     if request.changed is False:
         # KAN-208: escena identica -> se refresca el preview pero no se gasta IA.
         camera_eye_store(image, mime_type, None, False, None, None, request.request_id)
@@ -6329,6 +7433,14 @@ def openai_family_answer(
     ]
     if people_lines:
         context += "\n\nPersonas conocidas (que Faro reconoce):\n" + "\n".join(people_lines)
+    memory_lines = [
+        f"- {memory.summary}"
+        for memory in sorted(
+            repository.memories.values(), key=lambda item: item.created_at, reverse=True
+        )[:25]
+    ]
+    if memory_lines:
+        context += "\n\nDatos y recuerdos que ha contado la persona:\n" + "\n".join(memory_lines)
     care_lines = [
         f"- {contact.display_name} ({'familiar' if contact.role == 'family' else 'cuidador'})"
         for contact in sorted(repository.care_contacts.values(), key=lambda item: item.priority)
@@ -6351,6 +7463,19 @@ def openai_family_answer(
         profile_lines.append(
             f"- Última ubicación conocida: {location.latitude:.5f}, {location.longitude:.5f}"
         )
+    else:
+        # KAN-205: aunque no haya un aviso activo, Faro conoce la ultima posicion del movil.
+        stored_location = stored_device_location()
+        if stored_location is not None:
+            moment = stored_location.get("recorded_at")
+            age_note = ""
+            if moment is not None:
+                minutes = max(1, int((now() - moment).total_seconds() // 60))
+                age_note = f" (hace {minutes_label(minutes)})"
+            profile_lines.append(
+                f"- Última ubicación del móvil: {float(stored_location['latitude']):.5f}, "
+                f"{float(stored_location['longitude']):.5f}{age_note}"
+            )
     if profile_lines:
         context += "\n\nDatos del paciente:\n" + "\n".join(profile_lines)
     transcript = "\n".join(
@@ -6380,6 +7505,9 @@ def openai_family_answer(
         "4) Informar de las personas conocidas del paciente y de la red de cuidados (familiares y "
         "cuidadores) con sus nombres, usando «Personas conocidas» y «Red de cuidados».\n\n"
         "Reglas que debes cumplir siempre:\n"
+        "- Quien te escribe es SIEMPRE un familiar o cuidador, nunca el paciente. Si dice «dónde "
+        "estoy» o «qué me pasa», entiende que pregunta por el paciente y responde en tercera "
+        "persona («Leonardo está…»), sin dirigirte a él como si estuvieras hablando con él.\n"
         "- No repitas el resumen del día salvo que te pregunten por el día o por los eventos. Si "
         "el mensaje es un saludo, una despedida, un agradecimiento o charla, responde con "
         "naturalidad y brevedad SIN enumerar eventos ni repetir resúmenes anteriores.\n"
@@ -6466,18 +7594,14 @@ def openai_family_answer(
     return text_answer
 
 
-@app.post("/v1/family/ask", response_model=FamilyAnswer)
-def ask_family_question(
-    request: FamilyQuestion, authorization: Optional[str] = Header(default=None),
-) -> FamilyAnswer:
-    require_auth(authorization)
-    question = request.question.strip()
+def family_answer(question: str, conversation_id: str, language_hint: Optional[str] = None) -> FamilyAnswer:
+    """Motor unico de respuestas a la familia (portal y WhatsApp)."""
+    question = question.strip()
     if len(question) < 2:
         raise HTTPException(status_code=422, detail="Question is too short")
-    conversation_id = request.conversation_id or uuid4().hex
     history = repository.family_messages(conversation_id, limit=10)
     repository.add_family_message(conversation_id, "user", question)
-    language = family_language(request.language)
+    language = family_language(language_hint)
     target = family_target_date(question)
     period = family_period(question, language, target)
     if period is not None:
@@ -6530,6 +7654,14 @@ def ask_family_question(
         window_start=start, window_end=end, conversation_id=conversation_id,
         end_conversation=end_conversation, sources=sources,
     )
+
+
+@app.post("/v1/family/ask", response_model=FamilyAnswer)
+def ask_family_question(
+    request: FamilyQuestion, authorization: Optional[str] = Header(default=None),
+) -> FamilyAnswer:
+    require_auth(authorization)
+    return family_answer(request.question, request.conversation_id or uuid4().hex, request.language)
 
 
 class FamilySpeechRequest(BaseModel):
@@ -6878,6 +8010,64 @@ def list_devices(authorization: Optional[str] = Header(default=None)) -> DeviceI
     return repository.device_inventory()
 
 
+class SourceHeartbeat(BaseModel):
+    source: str = Field(pattern="^(glasses|phone|portal|backend)$")
+    battery_percent: Optional[int] = Field(default=None, ge=0, le=100)
+
+
+@app.post("/v1/devices/heartbeat")
+def device_heartbeat(
+    request: SourceHeartbeat, authorization: Optional[str] = Header(default=None)
+) -> dict:
+    """KAN-247: latido ligero (y bateria) para el estado del portal y de Faro Movil."""
+    require_auth_or_device(authorization)
+    remember_source_heartbeat(request.source, battery=request.battery_percent)
+    return {
+        "success": True,
+        "source": request.source,
+        "battery_percent": request.battery_percent,
+        "at": now().isoformat(),
+    }
+
+
+@app.get("/v1/devices/summary")
+def devices_summary(authorization: Optional[str] = Header(default=None)) -> dict:
+    """KAN-247: resumen de dispositivos para Faro Movil (credencial de dispositivo valida)."""
+    require_auth_or_device(authorization)
+    inventory = repository.device_inventory()
+    vitals = stored_health_vitals()
+    camera = inventory.cameras[0] if inventory.cameras else None
+    measured = vitals.get("measured_at") if vitals else None
+    age = int(max(0.0, (now() - measured).total_seconds() // 60)) if measured else None
+    # KAN-185: ultima posicion del movil (las gafas van con el paciente).
+    stored = stored_device_location()
+    last_location = None
+    if stored is not None:
+        recorded = stored.get("recorded_at")
+        last_location = {
+            "latitude": stored.get("latitude"),
+            "longitude": stored.get("longitude"),
+            "accuracy_meters": stored.get("accuracy_meters"),
+            "recorded_at": recorded.isoformat() if recorded is not None else None,
+            "age_minutes": (
+                int(max(0.0, (now() - recorded).total_seconds() // 60))
+                if recorded is not None else None
+            ),
+        }
+    return {
+        "sources": [source.model_dump(mode="json") for source in inventory.sources],
+        "camera": camera.model_dump(mode="json") if camera else None,
+        "last_location": last_location,
+        "watch": {
+            "available": bool(vitals),
+            "heart_rate_bpm": (vitals or {}).get("heart_rate_bpm"),
+            "oxygen_percent": (vitals or {}).get("oxygen_percent"),
+            "age_minutes": age,
+        },
+        "trackers": [tracker.model_dump(mode="json") for tracker in repository.list_trackers()],
+    }
+
+
 @app.put("/v1/devices/sources/{source}/settings", response_model=DeviceInventory)
 def update_device_source_settings(
     source: str, request: DeviceSettingsUpdate, authorization: Optional[str] = Header(default=None),
@@ -6928,7 +8118,7 @@ def test_device_connection(
 @app.get("/v1/trackers", response_model=list[Tracker])
 def list_trackers(authorization: Optional[str] = Header(default=None)) -> list[Tracker]:
     """KAN-165: rastreadores vinculados (llaves, cartera...) y su ultimo estado conocido."""
-    require_auth(authorization)
+    require_auth_or_device(authorization)
     return repository.list_trackers()
 
 
@@ -6966,8 +8156,12 @@ def update_tracker_status(
     tracker_id: UUID, request: TrackerStatusUpdate, authorization: Optional[str] = Header(default=None),
 ) -> Tracker:
     """Actualiza el estado del rastreador (cerca/lejos/perdido) y el sitio donde se vio."""
-    require_auth(authorization)
-    tracker = repository.set_tracker_status(tracker_id, request.status, request.place, request.source)
+    require_auth_or_device(authorization)
+    tracker = repository.set_tracker_status(
+        tracker_id, request.status, request.place, request.source,
+        latitude=request.latitude, longitude=request.longitude,
+        location_accuracy_meters=request.location_accuracy_meters,
+    )
     if tracker is None:
         raise HTTPException(status_code=404, detail="Tracker not found")
     return tracker
@@ -7347,6 +8541,36 @@ def last_object_memory(name: str, authorization: Optional[str] = Header(default=
     return matches[0] if matches else None
 
 
+@app.post("/v1/places", response_model=Place, status_code=201)
+def create_place(request: PlaceCreate, authorization: Optional[str] = Header(default=None)) -> Place:
+    """KAN-183: sitios conocidos para que Faro diga donde esta el paciente."""
+    require_auth(authorization)
+    place = Place(id=uuid4(), created_at=now(), **request.model_dump())
+    repository.places[place.id] = place
+    repository.save_places()
+    repository.add_event(EventCreate(
+        kind="caregiver_action", summary=f"Sitio conocido guardado: {place.name}",
+        source="portal", metadata={"place_id": str(place.id)},
+    ))
+    return place
+
+
+@app.get("/v1/places", response_model=list[Place])
+def list_places(authorization: Optional[str] = Header(default=None)) -> list[Place]:
+    require_auth(authorization)
+    return sorted(repository.places.values(), key=lambda item: item.name.lower())
+
+
+@app.delete("/v1/places/{place_id}", status_code=204)
+def delete_place(place_id: UUID, authorization: Optional[str] = Header(default=None)) -> Response:
+    require_auth(authorization)
+    if place_id not in repository.places:
+        raise HTTPException(status_code=404, detail="Place not found")
+    del repository.places[place_id]
+    repository.save_places()
+    return Response(status_code=204)
+
+
 MEDICATION_TIME_PATTERN = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 MEDICATION_GRACE = timedelta(minutes=20)
 
@@ -7426,6 +8650,7 @@ def run_medication_tick(moment: Optional[datetime] = None) -> MedicationTickResu
         if contacts:
             deliveries, _ = send_alert_to_contacts(contacts, EmergencyAlertCreate(
                 kind="medication", spoken_message=message, explicit_help_request=False,
+                detected_by="Faro",
             ))
             family_alert_status = (
                 "sent" if any(delivery.message_id for _, delivery in deliveries)
@@ -8109,6 +9334,7 @@ def dispatch_calendar_family_reminder(message: str) -> dict:
         return {"status": "no_contact", "recipients_delivered": 0, "recipient_failures": ""}
     deliveries, failures = send_alert_to_contacts(contacts, EmergencyAlertCreate(
         kind="reminder", spoken_message=message, explicit_help_request=False,
+        detected_by="Faro",
     ))
     delivered = sum(1 for _, delivery in deliveries if delivery.message_id)
     if failures:
@@ -8303,6 +9529,7 @@ def start_tick_scheduler(interval_seconds: int = 20) -> None:
                 run_medication_tick()
                 run_calendar_tick()
                 run_exercise_tick()
+                check_pending_confirmations()
             except Exception as error:  # noqa: BLE001 - el planificador no debe morir
                 logging.getLogger("aura.scheduler").warning("tick error: %s", error)
 
@@ -8477,6 +9704,40 @@ def list_acoustic_episodes(authorization: Optional[str] = Header(default=None)) 
     }
 
 
+ACOUSTIC_CAPTURE_SIGNALS = {
+    "low": {"fall", "scream"},
+    # KAN-79: un golpe de puerta entra como ruido; con sensibilidad media ya se manda foto
+    # del ojo para comprobar si la puerta ha quedado abierta o la persona se marcha.
+    "medium": {"fall", "scream", "cry", "cough", "noise"},
+    "high": {"fall", "scream", "cry", "cough", "noise", "shout"},
+}
+ACOUSTIC_CAPTURE_COOLDOWN = timedelta(minutes=2)
+_last_acoustic_capture: dict = {"at": None}
+
+
+def maybe_request_acoustic_capture(events: list) -> Optional[str]:
+    """KAN-187: un sonido relevante dispara una foto del ojo (como las gafas)."""
+    signals = {getattr(event, "signal", "") for event in events}
+    if not signals:
+        return None
+    patrol = load_camera_patrol()
+    allowed = ACOUSTIC_CAPTURE_SIGNALS.get(patrol.sensitivity, ACOUSTIC_CAPTURE_SIGNALS["medium"])
+    if not signals & allowed:
+        return None
+    with _camera_eye_lock:
+        moment = now()
+        last = _last_acoustic_capture.get("at")
+        if last is not None and moment - last < ACOUSTIC_CAPTURE_COOLDOWN:
+            return None
+        request_id = uuid4().hex
+        _camera_capture.update({
+            "request_id": request_id, "requested_at": moment, "fulfilled_at": None,
+        })
+        _last_acoustic_capture["at"] = moment
+    print(f"Acoustic capture requested ({', '.join(sorted(signals))}, sensibilidad {patrol.sensitivity})", flush=True)
+    return request_id
+
+
 @app.post("/v1/acoustic-audio")
 async def analyze_acoustic_audio(
     request: Request,
@@ -8504,6 +9765,7 @@ async def analyze_acoustic_audio(
 
     started_at = occurred_at or (now() - timedelta(seconds=duration))
     outcomes = feed_engine(acoustic_listening, events, started_at)
+    capture_requested = maybe_request_acoustic_capture(events)
     applied = []
     for event, outcome in zip(events, outcomes):
         at = started_at + timedelta(seconds=event.offset_seconds)
@@ -8516,4 +9778,5 @@ async def analyze_acoustic_audio(
         "duration_seconds": round(duration, 3),
         "events": [event.as_dict() for event in events],
         "results": applied,
+        "capture_requested": capture_requested,
     }

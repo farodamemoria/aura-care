@@ -234,7 +234,8 @@ Red de cuidados:
 Avisos:
 
 - `POST /v1/emergency-alerts`, `GET /v1/emergency-alerts`, `GET /v1/emergency-alerts/{alert_id}/image`,
-  `POST /v1/alerts/test`,
+  `POST /v1/alerts/test`, `POST /v1/alerts/vitals-followup/test` (prueba en servidor del segundo
+  mensaje con constantes, foto y ubicación),
   `GET /v1/whatsapp/webhook`, `POST /v1/whatsapp/webhook`, `GET /v1/whatsapp/statuses`,
   `POST /v1/protective-observations`.
 - Demos: `POST /v1/admin/reset-cooldowns` limpia los anti-repetición en memoria (reconocimiento,
@@ -257,6 +258,8 @@ Eventos, memoria y objetos:
   `GET /v1/conversation-memory/search`,
   `POST /v1/memories`, `GET /v1/memories`, `POST /v1/object-memories`,
   `GET /v1/object-memories`, `GET /v1/object-memories/last`.
+- Sitios conocidos (KAN-183): `POST /v1/places`, `GET /v1/places`, `DELETE /v1/places/{place_id}`.
+- Política de privacidad pública (KAN-89): `GET /privacidad` (sin autenticación).
 
 Medicación:
 
@@ -299,6 +302,7 @@ Emparejamiento y dispositivos:
 - `POST /v1/pairing-invites`, `POST /v1/pairing/claim`,
   `POST /v1/device-credentials/validate`, `GET /v1/devices`,
   `PUT /v1/devices/video-consent`, `PUT /v1/devices/sources/{source}/settings`,
+  `POST /v1/devices/heartbeat`, `GET /v1/devices/summary`,
   `POST /v1/devices/{device_id}/revoke`, `POST /v1/devices/connection-test`.
 
 Rastreadores vinculados (KAN-165):
@@ -350,7 +354,7 @@ Autenticación del portal:
 
 - **Stack**: HTML5, CSS y JavaScript **vanilla** (sin framework ni build). PWA instalable mediante
   `web/assets/manifest.webmanifest` (`display: standalone`, idioma `es`) y **service worker**
-  (`web/assets/sw.js`, caché `faro-familia-v69`) con estrategia «red primero, caché de respaldo».
+  (`web/assets/sw.js`, caché `faro-familia-v77`) con estrategia «red primero, caché de respaldo».
 - **Estructura**: `web/index.html` (vistas), `web/assets/app.js` (lógica y llamadas a la API),
   y las hojas `web/assets/app.css` + `events.css` + `people.css` + `care.css` + `patient.css` +
   `family.css` + `agenda.css`.

@@ -1,4 +1,4 @@
-"""KAN-131 - ejercicios genericos proactivos diarios."""
+﻿"""KAN-131 - ejercicios genericos proactivos diarios."""
 
 from __future__ import annotations
 
@@ -58,7 +58,13 @@ def test_aparecen_en_la_lista_de_ejercicios(client: TestClient) -> None:
 
 def test_el_tick_los_crea_y_los_pregunta_por_voz(client: TestClient) -> None:
     future = (main.now() + timedelta(days=7)).replace(hour=20, minute=0, second=0, microsecond=0)
-    assert main.run_exercise_tick(future) == 3
+    # KAN-241: se pregunta uno y los demas se reparten en el tiempo (no en cadena).
+    assert main.run_exercise_tick(future) == 1
     main.repository.take_voice_reminders()
-    assert all(exercise.asked_at is not None for exercise in _auto_daily())
+    exercises = _auto_daily()
+    assert len([item for item in exercises if item.asked_at is not None]) == 1
+    assert len([
+        item for item in exercises
+        if item.asked_at is None and item.scheduled_at is not None and item.scheduled_at > future
+    ]) == 2
     assert main.run_exercise_tick(future) == 0

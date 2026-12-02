@@ -13,7 +13,7 @@
   <link rel="apple-touch-icon" href="/assets/icon-180.png">
   <link rel="icon" href="/assets/icon-192.png" sizes="192x192" type="image/png">
   <link rel="manifest" href="/assets/manifest.webmanifest">
-  <link rel="stylesheet" href="/assets/app.css?v=10">
+  <link rel="stylesheet" href="/assets/app.css?v=12">
   <link rel="stylesheet" href="/assets/events.css?v=3">
   <link rel="stylesheet" href="/assets/people.css?v=2">
   <link rel="stylesheet" href="/assets/care.css?v=2">
@@ -108,6 +108,9 @@
         <article class="card vitals-card" id="vital-heart-card"><span class="vital-label">Frecuencia cardíaca</span><div class="vital-reading"><strong id="vital-heart-value">--</strong><span>lpm</span></div><small id="vital-heart-time">Sin datos</small></article>
         <article class="card vitals-card" id="vital-oxygen-card"><span class="vital-label">Oxígeno en sangre</span><div class="vital-reading"><strong id="vital-oxygen-value">--</strong><span>%</span></div><small id="vital-oxygen-time">Sin datos</small></article>
         <article class="card vitals-card"><span class="vital-label">Pasos hoy</span><div class="vital-reading"><strong id="vital-steps-value">--</strong><span>pasos</span></div><small id="vital-source">Reloj DM56 · Health Connect</small></article>
+        <article class="card vitals-card"><span class="vital-label">Distancia hoy</span><div class="vital-reading"><strong id="vital-distance-value">--</strong><span>km</span></div><small>Reloj DM56 · Health Connect</small></article>
+        <article class="card vitals-card"><span class="vital-label">Calorías hoy</span><div class="vital-reading"><strong id="vital-calories-value">--</strong><span>kcal</span></div><small>Reloj DM56 · Health Connect</small></article>
+        <article class="card vitals-card"><span class="vital-label">Sueño última noche</span><div class="vital-reading"><strong id="vital-sleep-value">--</strong></div><small>Reloj DM56 · Health Connect</small></article>
       </div>
       <article class="card vitals-status-card">
         <h3>Estado de la monitorización</h3>
@@ -267,8 +270,15 @@
           <button id="device-pair" type="button" class="primary">Emparejar dispositivo</button>
         </div>
       </div>
-      <div id="device-health" class="device-health" aria-live="polite"></div>
+      <div id="device-health" class="device-health" aria-live="polite" hidden></div>
       <p id="device-summary" class="status-line device-summary" role="status">Cargando dispositivos…</p>
+      <section class="device-group" aria-labelledby="faro-devices-title">
+        <div class="device-group-heading">
+          <h3 id="faro-devices-title" class="section-title">Dispositivos de Faro</h3>
+          <p class="device-group-hint">Gafas, reloj DM56, cámara del ojo y llavero localizador: estado y última señal.</p>
+        </div>
+        <div id="faro-devices" class="device-grid"></div>
+      </section>
       <div id="live-view" class="live-view-host" aria-live="polite" hidden></div>
       <div id="devices" class="device-groups"></div>
     </section>
@@ -305,6 +315,6 @@
       </div>
     </div>
   </dialog>
-  <script src="/assets/app.js?v=56" defer></script>
+  <script src="/assets/app.js?v=64" defer></script>
 </body>
 </html>

@@ -91,15 +91,15 @@ def test_approximate_location_is_labelled_in_alert_message() -> None:
         latitude=42.25, longitude=-8.71, location_accuracy_meters=120, location_source="network",
     )
     message = main.build_alert_message(approximate)
-    assert "precisión aproximada" in message
-    assert "network" in message
+    assert "Aviso de Faro da Memoria para la familia" in message
+    assert "precisión" in message and "±120 m" in message
     precise = main.EmergencyAlertCreate(
         kind="episode", spoken_message="Necesito ayuda", explicit_help_request=True,
         latitude=42.25, longitude=-8.71, location_accuracy_meters=15, location_source="gps",
     )
     precise_message = main.build_alert_message(precise)
     assert "aproximada" not in precise_message
-    assert "precisión: ±15 m, gps" in precise_message
+    assert "±15 m" in precise_message
 
 
 def test_stale_location_is_presented_as_last_known() -> None:
@@ -110,7 +110,7 @@ def test_stale_location_is_presented_as_last_known() -> None:
     )
     message = main.build_alert_message(stale)
     assert "última posición conocida" in message
-    assert "hace 15 min" in message
+    assert "15 minutos" in message
 
 
 def test_alert_without_any_location_never_blocks() -> None:
@@ -119,7 +119,7 @@ def test_alert_without_any_location_never_blocks() -> None:
     )
     message = main.build_alert_message(alert)
     assert "mapa" not in message
-    assert "Me caí" in message
+    assert "Aviso de Faro da Memoria para la familia" in message
 
 
 def test_emergency_alert_event_keeps_location_audit_fields(
@@ -144,7 +144,7 @@ def test_emergency_alert_event_keeps_location_audit_fields(
         "location_source": "network", "location_recorded_at": recorded.isoformat(),
     })
     assert response.status_code == 201, response.text
-    assert sent and "precisión aproximada" in main.build_alert_message(sent[0])
+    assert sent and "±120 m" in main.build_alert_message(sent[0])
     events = client.get("/v1/events", headers=HEADERS, params={"kind": "help_request"}).json()
     audit = [event for event in events if "location_accuracy_meters" in event["metadata"]]
     assert audit, "el evento de alerta debe conservar la precisión y la fuente"

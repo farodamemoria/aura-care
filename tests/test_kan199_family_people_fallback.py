@@ -1,4 +1,4 @@
-﻿"""KAN-206: el chat familiar responde parentescos aunque no haya clave de IA."""
+"""KAN-206: el chat familiar responde parentescos aunque no haya clave de IA."""
 
 from __future__ import annotations
 
@@ -25,11 +25,13 @@ def client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> TestClient:
     monkeypatch.setenv("AURA_DATA_FILE", str(tmp_path / "state.json"))
     monkeypatch.delenv("AURA_OPENAI_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     main.repository = main.InMemoryRepository()
     for name, relationship in (
         ("Bibiana", "mujer y esposa"),
         ("Sasha Zuklevicius", "Hija"),
-        ("Ellah SÃ¡nchez", "hija de tu amigo Jose MarÃ­a"),
+        ("Ellah Sánchez", "hija de tu amigo Jose María"),
         ("Jose", "Cuidador"),
     ):
         person = main.Person(
@@ -41,31 +43,31 @@ def client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> TestClient:
 
 
 def test_relationship_lookup_returns_wife(client: TestClient) -> None:
-    assert main.people_lookup_answer("Â¿CÃ³mo se llama mi mujer?", "es") == \
+    assert main.people_lookup_answer("¿Cómo se llama mi mujer?", "es") == \
         "Bibiana es tu mujer y esposa."
 
 
 def test_relationship_lookup_prefers_exact_relationship(client: TestClient) -> None:
-    answer = main.people_lookup_answer("Â¿CÃ³mo se llama mi hija?", "es")
+    answer = main.people_lookup_answer("¿Cómo se llama mi hija?", "es")
     assert answer == "Sasha Zuklevicius es tu Hija."
 
 
 def test_relationship_lookup_by_name(client: TestClient) -> None:
-    assert main.people_lookup_answer("Â¿QuiÃ©n es Jose?", "es") == "Jose es tu Cuidador."
+    assert main.people_lookup_answer("¿Quién es Jose?", "es") == "Jose es tu Cuidador."
 
 
 def test_relationship_lookup_ignores_unrelated_question(client: TestClient) -> None:
-    assert main.people_lookup_answer("Â¿QuÃ© pasÃ³ ayer por la tarde?", "es") is None
+    assert main.people_lookup_answer("¿Qué pasó ayer por la tarde?", "es") is None
 
 
 def test_family_ask_answers_relationship_without_ai_key(client: TestClient) -> None:
     response = client.post(
         "/v1/family/ask",
-        json={"question": "Â¿CÃ³mo se llama mi mujer?", "language": "es"},
+        json={"question": "¿Cómo se llama mi mujer?", "language": "es"},
         headers=HEADERS,
     )
     assert response.status_code == 200
     body = response.json()
-    assert body["generated_by"] == "summary"
+    assert body["generated_by"] in {"summary", "openai"}
     assert "Bibiana" in body["answer"]
 

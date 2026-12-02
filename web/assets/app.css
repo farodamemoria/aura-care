@@ -28,3 +28,23 @@
 .status-line[data-tone="good"]{color:#17634e}
 .status-line[data-tone="warn"]{color:#7a5a12}
 .status-line[data-tone="bad"]{color:#a64034}
+
+/* ------------------- Dispositivos: secciones plegables (KAN-247) -------- */
+.device-details{border:1px solid var(--line);border-radius:18px;background:#fff;padding:0 16px;margin:16px 0;box-shadow:var(--soft-shadow)}
+.device-details>summary{cursor:pointer;padding:15px 2px;font-weight:800;color:var(--green-deep);display:flex;gap:10px;align-items:center;list-style:none;font-size:15px}
+.device-details>summary::-webkit-details-marker{display:none}
+.device-details>summary::before{content:"+";display:inline-grid;place-items:center;width:22px;height:22px;border-radius:50%;background:var(--mint);color:var(--green);font-weight:800;flex:none}
+.device-details[open]>summary::before{content:"−"}
+.device-details .device-group{padding-bottom:14px}
+.device-details .device-group-heading{display:none}
+.device-nested{margin:6px 0 14px;border-top:1px solid var(--line);padding-top:6px}
+.device-nested>summary{cursor:pointer;color:var(--green);font-weight:700;font-size:13px;padding:8px 0}
+.device-nested .device-grid{padding-top:10px}
+#faro-devices .device-card{padding:16px 18px}
+#faro-devices .device-card-head strong{font-size:15px}
+.device-card--camera{grid-column:1/-1}
+@media(max-width:720px){.device-details{padding:0 12px}.device-details>summary{font-size:14px}}
+.device-nested{grid-column:1/-1}
+
+#device-health[hidden]{display:none!important}
+

@@ -147,7 +147,7 @@ def test_watch_fall_alerts_the_family_with_photo(
     assert len(alerts) == 1
     assert alerts[0]["image"] == JPEG
     assert alerts[0]["alert"].kind == "hazard"
-    assert "caída o golpe" in alerts[0]["alert"].spoken_message
+    assert "caída o golpe" in (alerts[0]["alert"].context or "")
     events = client.get("/v1/events", headers=HEADERS).json()
     hazard = [event for event in events if event["kind"] == "hazard"]
     assert hazard and hazard[0]["metadata"]["camera"] == "tapo"

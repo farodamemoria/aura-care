@@ -249,3 +249,17 @@ curl -s -X POST https://d2n7ih9kfxbzvd.cloudfront.net/v1/family/ask \
 > "Lee `CONTEXT.md` para tener todo el contexto del proyecto."
 
 Con eso ya conoces: qué es el producto, los repos, los enlaces (Jira, GitHub, AWS, Meta, Drive), la arquitectura del backend, el estado actual de las tareas y los pendientes. **No hay secretos en este documento**; si necesitas uno, pídeselo al titular o míralo en la EC2 (ver sección 4).
+
+---
+
+## Novedades 30-nov-2026 (KAN-245..248)
+
+- **Estado de dispositivos**: Camera Access y Faro Móvil muestran Gafas, Reloj DM56, Ojo Tapo y Llavero con su última señal. El portal Faro Familia tiene las mismas tarjetas en Dispositivos y latidos reales (`POST /v1/devices/heartbeat`) que sobreviven a reinicios.
+- **Salud**: la app lee pulso, SpO2, pasos, distancia, calorías y sueño de Health Connect (reloj DM56 vía GloryFit Pro) y los publica en `POST /v1/health/vitals`. Portal: pestaña Salud. Avisos WhatsApp: primero el aviso y después un segundo mensaje con las constantes cuando llegan.
+- **Medición bajo demanda**: `POST /v1/health/measure` crea una petición; el agente local `C:\ia\pruebas\vitals_measure_agent.py` la ejecuta por USB activando la detección automática del reloj. El reloj no tiene mando remoto público.
+- **Memoria familiar**: herramienta `remember_family_fact` en el pipeline; crea la persona en `/v1/people` y la memoria en `/v1/memories`. Cloe (nieta) ya está guardada.
+- **Imágenes en Faro Móvil**: el pipeline puede enviar `SHOW_IMAGE:` con URL o base64 y la app lo muestra a pantalla completa con cierre y temporizador. Herramientas `show_image` y `show_person_photo`.
+- **Paleta**: Camera Access y Faro Móvil usan azul Faro (#0064E0, marino #0B2E59); icono y nombre "Faro Cámara".
+- **APK publicadas**: `https://farofamilia.loginea.com/download/camera-access.apk` (+kan259/260) y `/download/faro-movil.apk` (0.6-mvp+kan259).
+- **Audio Faro Móvil**: fuerza micrófono y altavoz del teléfono, VOICE_COMMUNICATION, cancelación de eco y supresión de ruido; el HFP de las gafas no es fiable.
+- **Pendiente**: prueba end-to-end de reconocimiento facial (KAN-220) con el móvil libre; instalación en Mi 10 bloqueada por MIUI (KAN-238).

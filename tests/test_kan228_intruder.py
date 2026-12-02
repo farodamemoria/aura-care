@@ -91,3 +91,20 @@ def test_dry_run_never_sends_whatsapp(monkeypatch: pytest.MonkeyPatch) -> None:
         result = main.evaluate_camera_intruder(b"img", "escena", dry_run=True)
     assert result["status"] == "intruder" and result["dry_run"] is True
     assert result["alert"] is False
+
+def test_retrato_o_cuadro_no_es_intruso(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _FakeProvider(candidates=[main.FaceCandidate(person_id=uuid4(), confidence=97.0)])
+    monkeypatch.setattr(main, "face_provider", fake)
+    for _ in range(4):
+        result = main.evaluate_camera_intruder(
+            b"img", "se observa un retrato fotográfico antiguo enmarcado de un hombre"
+        )
+        assert result["status"] == "not_live"
+        assert result["alert"] is False
+def test_marco_decorativo_tampoco_es_intruso(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _FakeProvider(candidates=[main.FaceCandidate(person_id=uuid4(), confidence=97.0)])
+    monkeypatch.setattr(main, "face_provider", fake)
+    result = main.evaluate_camera_intruder(
+        b"img", "Se observa un hombre con bigote dentro de un marco decorativo ovalado"
+    )
+    assert result["status"] == "not_live"

@@ -181,6 +181,9 @@ function renderPatrol(patrol, usage) {
   const minutes = Math.round((patrol.interval_seconds || 300) / 60);
   state.textContent = (patrol.enabled ? 'Activa' : 'Apagada') + ' · ' + (patrol.sweep_degrees || 180) + '° horizontal · cada ' + minutes + ' min';
   if (patrol.vertical) state.textContent += ' · vertical ' + (patrol.vertical_degrees || 60) + '°';
+  if (patrol.away) state.textContent += ' · NADIE EN CASA (IA en pausa)';
+  if (patrol.quiet_enabled) state.textContent += ' · pausa nocturna ' + (patrol.quiet_start || '23:00') + '-' + (patrol.quiet_end || '07:00');
+  state.textContent += ' · sensibilidad ' + ({low: 'baja', medium: 'media', high: 'alta'}[patrol.sensitivity] || 'media');
   if (usage) state.textContent += ' · IA ' + usage.used + '/' + usage.budget + ' hoy';
 
   const form = document.createElement('form');
@@ -213,13 +216,29 @@ function renderPatrol(patrol, usage) {
   const vertical = document.createElement('input'); vertical.type = 'checkbox'; vertical.checked = Boolean(patrol.vertical);
   const labelVertical = document.createElement('label'); labelVertical.className = 'check';
   labelVertical.append(vertical, document.createTextNode(' Búsqueda vertical'));
+  const away = document.createElement('input'); away.type = 'checkbox'; away.checked = Boolean(patrol.away);
+  const labelAway = document.createElement('label'); labelAway.className = 'check';
+  labelAway.append(away, document.createTextNode(' Nadie en casa (pausar análisis IA)'));
+  const quiet = document.createElement('input'); quiet.type = 'checkbox'; quiet.checked = Boolean(patrol.quiet_enabled);
+  const labelQuiet = document.createElement('label'); labelQuiet.className = 'check';
+  labelQuiet.append(quiet, document.createTextNode(' Pausar de noche'));
+  const quietStart = document.createElement('input'); quietStart.type = 'time'; quietStart.value = patrol.quiet_start || '23:00';
+  const quietEnd = document.createElement('input'); quietEnd.type = 'time'; quietEnd.value = patrol.quiet_end || '07:00';
+  const sensitivity = document.createElement('select');
+  [['low', 'Baja'], ['medium', 'Media'], ['high', 'Alta']].forEach(([value, label]) => {
+    const option = document.createElement('option'); option.value = value; option.textContent = label;
+    sensitivity.append(option);
+  });
+  sensitivity.value = patrol.sensitivity || 'medium';
   const button = document.createElement('button'); button.type = 'submit'; button.className = 'secondary'; button.textContent = 'Guardar patrulla';
   form.append(
     field('Barrido horizontal', select),
     field('Barrido vertical', verticalSelect),
     field('Intervalo (min)', interval),
     field('Presupuesto IA/día', budget),
-    labelToggle, labelVertical, button,
+    labelToggle, labelVertical, labelAway, labelQuiet,
+    field('Pausa desde', quietStart), field('Pausa hasta', quietEnd),
+    field('Sensibilidad', sensitivity), button,
   );
   form.onsubmit = async (event) => {
     event.preventDefault();
@@ -236,6 +255,11 @@ function renderPatrol(patrol, usage) {
         vertical: vertical.checked,
         vertical_degrees: parseInt(verticalSelect.value, 10),
         vertical_step_degrees: 30,
+        away: away.checked,
+        quiet_enabled: quiet.checked,
+        quiet_start: quietStart.value || '23:00',
+        quiet_end: quietEnd.value || '07:00',
+        sensitivity: sensitivity.value || 'medium',
       })});
       toast('Patrulla guardada.', 'success');
       await load();
@@ -478,6 +502,7 @@ async function load() {
   renderCareContacts(contacts, people);
   renderHealth({inventory: devices, tracking, reviews, contacts, events});
   renderDevices(devices, liveViews, trackers);
+  renderFaroDevices(vitals, devices, trackers);
   renderPatrol(patrol, cameraUsage);
   renderHealthVitals(vitals);
   renderCameraEye();
@@ -500,10 +525,15 @@ function setVitalTone(card, tone) {
   if (card) card.dataset.tone = tone;
 }
 
+let lastVitalsMeasuredAt = null;
+
 function renderHealthVitals(vitals) {
   const heart = document.querySelector('#vital-heart-value');
   const oxygen = document.querySelector('#vital-oxygen-value');
   const steps = document.querySelector('#vital-steps-value');
+  const distance = document.querySelector('#vital-distance-value');
+  const calories = document.querySelector('#vital-calories-value');
+  const sleep = document.querySelector('#vital-sleep-value');
   const heartTime = document.querySelector('#vital-heart-time');
   const oxygenTime = document.querySelector('#vital-oxygen-time');
   const status = document.querySelector('#vital-status');
@@ -513,6 +543,9 @@ function renderHealthVitals(vitals) {
     heart.textContent = '--';
     oxygen.textContent = '--';
     if (steps) steps.textContent = '--';
+    if (distance) distance.textContent = '--';
+    if (calories) calories.textContent = '--';
+    if (sleep) sleep.textContent = '--';
     heartTime.textContent = 'Sin datos';
     oxygenTime.textContent = 'Sin datos';
     status.textContent = 'Todavía no hay constantes del reloj. Abre Faro en el móvil para que sincronice.';
@@ -521,6 +554,7 @@ function renderHealthVitals(vitals) {
     setVitalTone(document.querySelector('#vital-oxygen-card'), 'neutral');
     return;
   }
+  lastVitalsMeasuredAt = vitals.measured_at || null;
   const age = vitals.age_minutes;
   const measured = vitals.measured_at ? new Date(vitals.measured_at) : null;
   const clock = measured ? measured.toLocaleTimeString('es-ES', {hour: '2-digit', minute: '2-digit'}) : '';
@@ -529,6 +563,9 @@ function renderHealthVitals(vitals) {
   heart.textContent = heartValue != null ? String(heartValue) : '--';
   oxygen.textContent = oxygenValue != null ? Number(oxygenValue).toFixed(1).replace(/\.0$/, '') : '--';
   if (steps) steps.textContent = vitals.steps_today != null ? String(vitals.steps_today) : '--';
+  if (distance) distance.textContent = vitals.distance_meters_today != null ? (Number(vitals.distance_meters_today) / 1000).toFixed(2).replace(/\.00$/, '').replace(/(\.\d)0$/, '$1') : '--';
+  if (calories) calories.textContent = vitals.calories_today != null ? String(Math.round(Number(vitals.calories_today))) : '--';
+  if (sleep) sleep.textContent = vitals.sleep_minutes_last_night != null ? `${Math.floor(Number(vitals.sleep_minutes_last_night) / 60)} h ${Math.round(Number(vitals.sleep_minutes_last_night) % 60)} min` : '--';
   const ageText = timeAgoText(age);
   const when = `${ageText}${clock ? ` · ${clock}` : ''}`;
   heartTime.textContent = heartValue != null ? when : 'Sin datos';
@@ -542,12 +579,99 @@ function renderHealthVitals(vitals) {
   note.textContent = vitals.note || '';
 }
 
+function renderFaroDevices(vitals, devices, trackers) {
+  const target = document.querySelector('#faro-devices');
+  if (!target) return;
+  target.replaceChildren();
+  const camera = ((devices && devices.cameras) || [])[0];
+  const tracker = (trackers || [])[0];
+  const glassesSource = ((devices && devices.sources) || []).find(source => source.source === 'glasses');
+  const glassesAge = glassesSource ? minutesAgo(glassesSource.last_event_at) : null;
+  const watchAvailable = Boolean(vitals && vitals.available);
+  const watchAge = watchAvailable ? vitals.age_minutes : null;
+  const cameraAge = camera ? minutesAgo(camera.last_frame_at) : null;
+  const trackerAge = tracker ? minutesAgo(tracker.last_seen_at) : null;
+  const items = [
+    {
+      label: 'Gafas',
+      online: glassesAge != null && glassesAge < 15,
+      detail: glassesAge != null ? `Última señal ${timeAgoText(glassesAge)}.` : 'Sin actividad reciente.',
+    },
+    {
+      label: 'Reloj DM56',
+      online: watchAvailable && watchAge != null && watchAge <= 45,
+      detail: watchAvailable
+        ? `${vitals.heart_rate_bpm ?? '--'} lpm · ${vitals.oxygen_percent ?? '--'} % · ${timeAgoText(watchAge)}`
+        : 'Sin datos de Health Connect. Abre Faro en el móvil.',
+    },
+    {
+      label: 'Ojo (cámara Tapo)',
+      online: Boolean(camera && camera.online && (cameraAge == null || cameraAge < 10)),
+      detail: camera
+        ? (cameraAge != null ? `Última imagen ${timeAgoText(cameraAge)}.` : 'Sin imágenes recientes.')
+        : 'Cámara no configurada.',
+    },
+    {
+      label: tracker ? tracker.name : 'Llavero',
+      online: Boolean(tracker && trackerAge != null && trackerAge < 12 * 60),
+      detail: tracker
+        ? `${tracker.place || tracker.status || 'Sin ubicación'} · ${timeAgoText(trackerAge)}`
+        : 'Sin llavero configurado.',
+    },
+  ];
+  items.forEach(item => {
+    const card = document.createElement('article');
+    card.className = 'device-card';
+    const head = document.createElement('div');
+    head.className = 'device-card-head';
+    const title = document.createElement('strong');
+    title.textContent = item.label;
+    head.append(title, statusChip(item.online));
+    const detail = document.createElement('p');
+    detail.className = 'device-meta';
+    detail.textContent = item.detail;
+    card.append(head, detail);
+    target.append(card);
+  });
+}
+
 async function loadHealthVitals() {
   try { renderHealthVitals(await api('/v1/health/vitals')); } catch { /* el resto del panel sigue funcionando */ }
 }
+
+async function requestHealthMeasure() {
+  const status = document.querySelector('#vital-status');
+  const before = lastVitalsMeasuredAt;
+  try {
+    await api('/v1/health/measure', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+    if (status) {
+      status.textContent = 'Medición en curso; el reloj puede tardar unos minutos…';
+      status.dataset.tone = 'warn';
+    }
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      await new Promise(resolve => setTimeout(resolve, 10000));
+      const vitals = await api('/v1/health/vitals');
+      renderHealthVitals(vitals);
+      if (vitals.available && vitals.measured_at && vitals.measured_at !== before) {
+        toast('Medición recibida del reloj.', 'success');
+        return;
+      }
+    }
+    toast('El reloj no ha enviado una medición nueva. Comprueba que está cerca, con batería y puesto en la muñeca.', 'error');
+  } catch (error) { notify(error); }
+}
+
 setInterval(loadHealthVitals, 60000);
+
+async function portalHeartbeat() {
+  try {
+    await api('/v1/devices/heartbeat', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({source: 'portal'})});
+  } catch { /* el portal sigue funcionando aunque falle el latido */ }
+}
+portalHeartbeat();
+setInterval(portalHeartbeat, 60000);
 const healthRefresh = document.querySelector('#health-refresh');
-if (healthRefresh) healthRefresh.addEventListener('click', loadHealthVitals);
+if (healthRefresh) healthRefresh.addEventListener('click', requestHealthMeasure);
 
 const eventLabels = {conversation: 'Conversación', episode: 'Pérdida de memoria o episodio', help_request: 'Petición de ayuda', location: 'Ubicación', recognition: 'Persona reconocida', caregiver_action: 'Acción familiar', hazard: 'Peligro detectado', object_location: 'Objeto recordado', routine: 'Rutina', system: 'Sistema'};
 const hazardLabels = {smoke_or_fire: 'Fuego o humo', broken_glass: 'Cristales rotos', dangerous_impact: 'Impacto fuerte', water_running: 'Agua corriendo', cookware_heating: 'Cocina encendida', fridge_open: 'Nevera abierta', door_open: 'Puerta abierta', keys_location: 'Llaves localizadas'};
@@ -1242,8 +1366,29 @@ function deviceSection(title, hint) {
   return {section, body};
 }
 
-function deviceSource(inventory, kind) {
-  return (inventory.sources || []).find(source => source.source === kind)
+function collapseSection(section, label) {
+  const details = document.createElement('details');
+  details.className = 'device-details';
+  const summary = document.createElement('summary');
+  summary.textContent = label || section.querySelector('.section-title')?.textContent || 'Más';
+  const heading = section.querySelector('.device-group-heading');
+  if (heading) heading.remove();
+  details.append(summary, section);
+  return details;
+}
+
+function nestedDetails(label) {
+  const details = document.createElement('details');
+  details.className = 'device-nested';
+  const summary = document.createElement('summary');
+  summary.textContent = label;
+  const body = document.createElement('div');
+  body.className = 'device-grid';
+  details.append(summary, body);
+  return {details, body};
+}
+
+function deviceSource(inventory, kind) {  return (inventory.sources || []).find(source => source.source === kind)
     || {source: kind, events_24h: 0, last_event_at: null};
 }
 
@@ -1470,6 +1615,12 @@ function sourceCard(kind, inventory, options = {}) {
   count.className = 'device-meta';
   count.textContent = `${source.events_24h} evento(s) en 24 h`;
   card.append(head, last, count);
+  if (source.battery_percent != null) {
+    const battery = document.createElement('p');
+    battery.className = 'device-meta';
+    battery.textContent = `Batería: ${source.battery_percent}%`;
+    card.append(battery);
+  }
   if (options.permissions) card.append(permissionsForm(kind, deviceSettings(inventory, kind)));
   const actions = document.createElement('div');
   actions.className = 'device-actions';
@@ -1523,7 +1674,7 @@ function renderDevices(inventory, liveViews, trackers) {
     summary.textContent = `${onlineCount} de 4 dispositivos en línea · actualizado a las ${new Date().toLocaleTimeString()}`;
   }
 
-  const hardware = deviceSection('Dispositivos', 'Estado, permisos y acciones de cada dispositivo real de la casa.');
+  const hardware = deviceSection('Canales y servicios', 'Estado, permisos y acciones de las gafas, el móvil, la cámara, el portal y el servicio.');
   hardware.body.append(sourceCard('glasses', inventory, {permissions: true}));
   hardware.body.append(sourceCard('phone', inventory, {permissions: true}));
   hardware.body.append(cameraCard(inventory));
@@ -1531,8 +1682,8 @@ function renderDevices(inventory, liveViews, trackers) {
   hardware.body.append(sourceCard('backend', inventory, {onlineText: 'Servicio activo', offlineText: 'Sin actividad'}));
   target.append(hardware.section);
 
-  const access = deviceSection('Accesos autorizados', 'Cada código de emparejamiento crea una credencial con un rol. Revócala cuando deje de usarse.');
-  (inventory.devices || []).forEach(device => {
+  const access = deviceSection('Accesos autorizados', 'Credenciales de la familia y cuidadores. Los revocados quedan ocultos.');
+  const appendAccessCard = (container, device) => {
     const card = document.createElement('article');
     card.className = 'device-card device-card--access';
     const head = document.createElement('div');
@@ -1560,10 +1711,19 @@ function renderDevices(inventory, liveViews, trackers) {
       };
       card.append(revoke);
     }
-    access.body.append(card);
-  });
-  if (!access.body.children.length) access.body.append(empty('Todavía no hay accesos emparejados. Usa «Emparejar dispositivo».'));
-  target.append(access.section);
+    container.append(card);
+  };
+  const accessDevices = inventory.devices || [];
+  const activeAccess = accessDevices.filter(device => !device.revoked);
+  const revokedAccess = accessDevices.filter(device => device.revoked);
+  activeAccess.forEach(device => appendAccessCard(access.body, device));
+  if (!activeAccess.length) access.body.append(empty('Todavía no hay accesos activos. Usa «Emparejar dispositivo».'));
+  if (revokedAccess.length) {
+    const revoked = nestedDetails(`Ver accesos revocados (${revokedAccess.length})`);
+    revokedAccess.forEach(device => appendAccessCard(revoked.body, device));
+    access.body.append(revoked.details);
+  }
+  target.append(collapseSection(access.section, `Accesos autorizados (${activeAccess.length} activos)`));
 
   const privacy = deviceSection('Privacidad y consentimiento', 'El vídeo en directo solo se puede solicitar con consentimiento activo y queda auditado.');
   const consent = document.createElement('article');
@@ -1595,7 +1755,7 @@ function renderDevices(inventory, liveViews, trackers) {
   target.append(privacy.section);
 
   const transmissions = deviceSection('Transmisiones', 'Solicitudes de vídeo en directo registradas y auditadas.');
-  (liveViews || []).forEach(view => {
+  const appendViewCard = (container, view) => {
     const card = document.createElement('article');
     card.className = 'device-card device-card--live';
     const head = document.createElement('div');
@@ -1636,10 +1796,19 @@ function renderDevices(inventory, liveViews, trackers) {
       frames.textContent = `${view.frame_count} fotograma(s) recibidos`;
       card.append(frames);
     }
-    transmissions.body.append(card);
-  });
-  if (!transmissions.body.children.length) transmissions.body.append(empty('Sin solicitudes de transmisión.'));
-  target.append(transmissions.section);
+    container.append(card);
+  };
+  const views = liveViews || [];
+  const activeViews = views.filter(view => view.status === 'pending' || view.status === 'active');
+  const pastViews = views.filter(view => view.status !== 'pending' && view.status !== 'active').slice(0, 10);
+  activeViews.forEach(view => appendViewCard(transmissions.body, view));
+  if (!activeViews.length) transmissions.body.append(empty('Sin solicitudes activas.'));
+  if (pastViews.length) {
+    const past = nestedDetails(`Ver historial (${pastViews.length})`);
+    pastViews.forEach(view => appendViewCard(past.body, view));
+    transmissions.body.append(past.details);
+  }
+  target.append(collapseSection(transmissions.section, `Transmisiones (${activeViews.length} activas)`));
 
   const trackerSection = deviceSection('Rastreadores', 'Objetos con localizador (llaves, cartera…) y su último estado conocido.');
   const trackerLabels = {keys: 'Llaves', wallet: 'Cartera', bag: 'Bolso', other: 'Objeto'};
@@ -1660,7 +1829,7 @@ function renderDevices(inventory, liveViews, trackers) {
     trackerSection.body.append(card);
   });
   if (!trackerSection.body.children.length) trackerSection.body.append(empty('Sin rastreadores vinculados. Se gestionan con la API de rastreadores.'));
-  target.append(trackerSection.section);
+  target.append(collapseSection(trackerSection.section, `Rastreadores (${(trackers || []).length})`));
 }
 
 async function renderReviews(reviews, people) {
@@ -1974,14 +2143,25 @@ async function askFaro(question) {
 talkForm.addEventListener('submit', event => { event.preventDefault(); askFaro(talkInput.value); });
 
 const microphoneMessage = 'Necesitas permitir el micrófono. En la app instalada, abre Ajustes del teléfono → Aplicaciones → Faro → Permisos → Micrófono, y vuelve a intentarlo.';
+const microphoneBlockedMessage = 'El micrófono está bloqueado para esta web. En la app: toca los tres puntos (⋮) → Configuración del sitio → Micrófono → Permitir. En Chrome: candado de la barra → Permisos → Micrófono → Permitir. Después vuelve a pulsar Hablar.';
 
 async function requestMicrophone() {
-  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return true;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return {ok: true};
   try {
+    if (navigator.permissions && navigator.permissions.query) {
+      try {
+        const status = await navigator.permissions.query({name: 'microphone'});
+        if (status.state === 'denied') return {ok: false, blocked: true};
+      } catch (error) { /* el navegador no expone el estado del microfono */ }
+    }
     const stream = await navigator.mediaDevices.getUserMedia({audio: true});
     stream.getTracks().forEach(track => track.stop());
-    return true;
-  } catch (error) { return false; }
+    return {ok: true};
+  } catch (error) {
+    console.warn('Faro: no se pudo abrir el microfono', error && error.name, error && error.message);
+    const blocked = error && (error.name === 'NotAllowedError' || error.name === 'SecurityError');
+    return {ok: false, blocked: Boolean(blocked)};
+  }
 }
 
 if (SpeechRecognition && talkMic) {
@@ -1996,8 +2176,12 @@ if (SpeechRecognition && talkMic) {
   };
   const setListening = value => { listening = value; updateMic(); };
   startListening = async () => {
-    const granted = await requestMicrophone();
-    if (!granted) { conversationMode = false; setListening(false); return notify(new Error(microphoneMessage)); }
+    const permission = await requestMicrophone();
+    if (!permission.ok) {
+      conversationMode = false;
+      setListening(false);
+      return notify(new Error(permission.blocked ? microphoneBlockedMessage : microphoneMessage));
+    }
     try { stopSpeaking(); recognition.start(); setListening(true); }
     catch (error) { setListening(false); }
   };
@@ -2011,7 +2195,7 @@ if (SpeechRecognition && talkMic) {
   recognition.addEventListener('end', () => setListening(false));
   recognition.addEventListener('error', event => {
     setListening(false);
-    if (event.error === 'not-allowed' || event.error === 'service-not-allowed') { conversationMode = false; return notify(new Error(microphoneMessage)); }
+    if (event.error === 'not-allowed' || event.error === 'service-not-allowed') { conversationMode = false; return notify(new Error(microphoneBlockedMessage)); }
     if (event.error !== 'aborted' && event.error !== 'no-speech') notify(new Error('No se pudo escuchar. Prueba a escribir la pregunta.'));
   });
   talkMic.addEventListener('click', () => {
