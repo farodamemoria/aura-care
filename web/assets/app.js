@@ -184,7 +184,17 @@ function renderPatrol(patrol, usage) {
   if (patrol.away) state.textContent += ' · NADIE EN CASA (IA en pausa)';
   if (patrol.quiet_enabled) state.textContent += ' · pausa nocturna ' + (patrol.quiet_start || '23:00') + '-' + (patrol.quiet_end || '07:00');
   state.textContent += ' · sensibilidad ' + ({low: 'baja', medium: 'media', high: 'alta'}[patrol.sensitivity] || 'media');
-  if (usage) state.textContent += ' · IA ' + usage.used + '/' + usage.budget + ' hoy';
+  if (usage) {
+    const exhausted = Number(usage.used) >= Number(usage.budget);
+    state.textContent += ' · IA ' + usage.used + '/' + usage.budget + ' hoy';
+    if (exhausted) {
+      // KAN-259: sin presupuesto el Ojo deja de analizar (solo preview) y nadie se enteraba.
+      state.textContent += ' — PRESUPUESTO AGOTADO: el Ojo solo guarda imagenes, NO analiza';
+      state.dataset.tone = 'warn';
+      state.style.color = '#B3261E';
+      state.style.fontWeight = '600';
+    }
+  }
 
   const form = document.createElement('form');
   form.className = 'device-patrol-form';
