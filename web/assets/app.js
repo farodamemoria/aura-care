@@ -189,7 +189,7 @@ function renderPatrol(patrol, usage) {
     state.textContent += ' · IA ' + usage.used + '/' + usage.budget + ' hoy';
     if (exhausted) {
       // KAN-259: sin presupuesto el Ojo deja de analizar (solo preview) y nadie se enteraba.
-      state.textContent += ' — PRESUPUESTO AGOTADO: el Ojo solo guarda imagenes, NO analiza';
+      state.textContent += ' — PRESUPUESTO AGOTADO: el Ojo solo guarda imágenes, NO analiza';
       state.dataset.tone = 'warn';
       state.style.color = '#B3261E';
       state.style.fontWeight = '600';
