@@ -8253,6 +8253,24 @@ def update_tracker(
     return tracker
 
 
+_MOJIBAKE_PATTERN = r"[\u00c3\u00c2]|\u00e2\u20ac"
+
+
+def repair_mojibake(value: str) -> str:
+    """KAN-229: repara texto doblemente codificado (UTF-8 leido como Latin-1).
+
+    Los moviles con la app antigua mandan "sin señal" mal codificado; se reconstruye aqui
+    para que el portal nunca muestre caracteres raros.
+    """
+    if not value or not re.search(_MOJIBAKE_PATTERN, value):
+        return value
+    try:
+        fixed = value.encode("latin-1").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return value
+    return value if re.search(_MOJIBAKE_PATTERN, fixed) else fixed
+
+
 @app.post("/v1/trackers/{tracker_id}/status", response_model=Tracker)
 def update_tracker_status(
     tracker_id: UUID, request: TrackerStatusUpdate, authorization: Optional[str] = Header(default=None),
@@ -8260,7 +8278,7 @@ def update_tracker_status(
     """Actualiza el estado del rastreador (cerca/lejos/perdido) y el sitio donde se vio."""
     require_auth_or_device(authorization)
     tracker = repository.set_tracker_status(
-        tracker_id, request.status, request.place, request.source,
+        tracker_id, request.status, repair_mojibake(request.place), request.source,
         latitude=request.latitude, longitude=request.longitude,
         location_accuracy_meters=request.location_accuracy_meters,
     )
