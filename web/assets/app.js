@@ -589,6 +589,13 @@ function renderHealthVitals(vitals) {
   note.textContent = vitals.note || '';
 }
 
+function trackerPlaceText(tracker) {
+  const place = (tracker && tracker.place ? tracker.place : '').trim();
+  if (place && !/sin se[ñn]al/i.test(place)) return place;
+  if (tracker && tracker.latitude != null && tracker.longitude != null) return 'posición guardada';
+  return 'sin datos de posición';
+}
+
 function renderFaroDevices(vitals, devices, trackers) {
   const target = document.querySelector('#faro-devices');
   if (!target) return;
@@ -623,12 +630,18 @@ function renderFaroDevices(vitals, devices, trackers) {
     },
     {
       label: tracker ? tracker.name : 'Llavero',
-      online: Boolean(tracker && trackerAge != null && trackerAge < 12 * 60),
+      online: Boolean(
+        tracker && tracker.status === 'near' && trackerAge != null && trackerAge < 15
+      ),
       detail: tracker
-        ? `${tracker.place || tracker.status || 'Sin ubicación'} · ${timeAgoText(trackerAge)}`
+        ? (tracker.status === 'near'
+            ? `Cerca de ti${tracker.place ? ` · ${tracker.place}` : ''} · ${timeAgoText(trackerAge)}`
+            : `Sin señal ahora · última vez: ${trackerPlaceText(tracker)} · ${timeAgoText(trackerAge)}`)
         : 'Sin llavero configurado.',
       action: tracker ? () => testTrackerConnection(tracker) : null,
       actionLabel: 'Probar ahora',
+      onlineText: 'Cerca',
+      offlineText: 'Sin señal',
     },
   ];
   items.forEach(item => {
@@ -638,7 +651,14 @@ function renderFaroDevices(vitals, devices, trackers) {
     head.className = 'device-card-head';
     const title = document.createElement('strong');
     title.textContent = item.label;
-    head.append(title, statusChip(item.online));
+    head.append(
+      title,
+      statusChip(
+        item.online,
+        item.onlineText || 'En línea',
+        item.offlineText || 'Sin actividad reciente'
+      )
+    );
     const detail = document.createElement('p');
     detail.className = 'device-meta';
     detail.textContent = item.detail;
@@ -1464,8 +1484,7 @@ function deviceOnline(source) {
   return Boolean(source.last_event_at && Date.now() - new Date(source.last_event_at).getTime() < 15 * 60 * 1000);
 }
 
-function statusChip(online, onlineText = 'En línea', offlineText = 'Sin actividad reciente') {
-  const chip = document.createElement('span');
+function statusChip(online, onlineText = 'En línea', offlineText = 'Sin actividad reciente') {  const chip = document.createElement('span');
   chip.className = 'device-status ' + (online ? 'is-online' : 'is-offline');
   chip.textContent = online ? onlineText : offlineText;
   return chip;
