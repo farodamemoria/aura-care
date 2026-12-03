@@ -358,6 +358,12 @@ Constantes del reloj (KAN-247):
 - `POST /v1/trackers/scans/{scan_id}/result`: el móvil publica si ha detectado el llavero, la
   señal (RSSI) y el nombre del dispositivo.
 - `GET /v1/trackers/scans/{scan_id}`: resultado para el portal (éxito, no detectado o caducado).
+- `POST /v1/trackers/{tracker_id}/ring`: pide al móvil que haga sonar el llavero (202 con la
+  petición; caduca a los 120 s).
+- `GET /v1/trackers/rings/pending`: el móvil recoge las peticiones de sonido pendientes.
+- `POST /v1/trackers/rings/{ring_id}/result`: el móvil confirma si ha sonado (`played`) o si el
+  llavero no expone el comando (`unsupported`, con detalle).
+- `GET /v1/trackers/rings/{ring_id}`: estado para el portal y la voz.
 
   avisos. Los mensajes de WhatsApp (texto y plantilla `faro_emergency_alert`) añaden
   «Constantes del reloj: pulso N lpm, oxígeno N % (medidas hace X min)».
@@ -371,7 +377,7 @@ Autenticación del portal:
 
 - **Stack**: HTML5, CSS y JavaScript **vanilla** (sin framework ni build). PWA instalable mediante
   `web/assets/manifest.webmanifest` (`display: standalone`, idioma `es`) y **service worker**
-  (`web/assets/sw.js`, caché `faro-familia-v82`) con estrategia «red primero, caché de respaldo».
+  (`web/assets/sw.js`, caché `faro-familia-v83`) con estrategia «red primero, caché de respaldo».
 - **Estructura**: `web/index.html` (vistas), `web/assets/app.js` (lógica y llamadas a la API),
   y las hojas `web/assets/app.css` + `events.css` + `people.css` + `care.css` + `patient.css` +
   `family.css` + `agenda.css`.

@@ -8226,6 +8226,104 @@ def finish_tracker_scan(
     return scan
 
 
+# KAN-185: peticion de hacer sonar el llavero (igual que el escaneo, efimera).
+class TrackerRingResult(BaseModel):
+    played: bool
+    detail: Optional[str] = Field(default=None, max_length=200)
+
+
+class TrackerRing(BaseModel):
+    id: str
+    tracker_id: UUID
+    tracker_name: str
+    status: str = "pending"
+    requested_at: datetime
+    answered_at: Optional[datetime] = None
+    detail: Optional[str] = None
+    requested_by: str = "portal"
+
+
+_tracker_rings: dict[str, TrackerRing] = {}
+_tracker_rings_lock = Lock()
+TRACKER_RING_TTL_SECONDS = 120
+
+
+def _prune_tracker_rings() -> None:
+    current = now()
+    with _tracker_rings_lock:
+        expired = [
+            ring_id
+            for ring_id, ring in _tracker_rings.items()
+            if (current - ring.requested_at).total_seconds() > TRACKER_RING_TTL_SECONDS
+        ]
+        for ring_id in expired:
+            ring = _tracker_rings.pop(ring_id, None)
+            if ring is not None and ring.status == "pending":
+                ring.status = "expired"
+
+
+@app.post("/v1/trackers/{tracker_id}/ring", response_model=TrackerRing, status_code=202)
+def start_tracker_ring(
+    tracker_id: UUID, authorization: Optional[str] = Header(default=None),
+) -> TrackerRing:
+    """El portal (o la voz) pide hacer sonar el llavero ahora."""
+    require_auth(authorization)
+    _prune_tracker_rings()
+    tracker = next((t for t in repository.list_trackers() if t.id == tracker_id), None)
+    if tracker is None:
+        raise HTTPException(status_code=404, detail="Tracker not found")
+    ring = TrackerRing(
+        id=uuid4().hex,
+        tracker_id=tracker.id,
+        tracker_name=tracker.name,
+        status="pending",
+        requested_at=datetime.now(timezone.utc),
+    )
+    with _tracker_rings_lock:
+        _tracker_rings[ring.id] = ring
+    return ring
+
+
+@app.get("/v1/trackers/rings/pending", response_model=list[TrackerRing])
+def pending_tracker_rings(authorization: Optional[str] = Header(default=None)) -> list[TrackerRing]:
+    """El movil pregunta si hay que hacer sonar el llavero."""
+    require_auth_or_device(authorization)
+    _prune_tracker_rings()
+    with _tracker_rings_lock:
+        return [ring for ring in _tracker_rings.values() if ring.status == "pending"]
+
+
+@app.get("/v1/trackers/rings/{ring_id}", response_model=TrackerRing)
+def get_tracker_ring(ring_id: str, authorization: Optional[str] = Header(default=None)) -> TrackerRing:
+    """El portal consulta si el llavero ha sonado."""
+    require_auth(authorization)
+    _prune_tracker_rings()
+    with _tracker_rings_lock:
+        ring = _tracker_rings.get(ring_id)
+    if ring is None:
+        raise HTTPException(status_code=404, detail="Ring not found")
+    return ring
+
+
+@app.post("/v1/trackers/rings/{ring_id}/result", response_model=TrackerRing)
+def finish_tracker_ring(
+    ring_id: str,
+    request: TrackerRingResult,
+    authorization: Optional[str] = Header(default=None),
+) -> TrackerRing:
+    """El movil confirma si ha podido hacer sonar el llavero."""
+    require_auth_or_device(authorization)
+    _prune_tracker_rings()
+    with _tracker_rings_lock:
+        ring = _tracker_rings.get(ring_id)
+        if ring is None:
+            raise HTTPException(status_code=404, detail="Ring not found")
+        ring.status = "played" if request.played else "unsupported"
+        ring.detail = (request.detail or "").strip() or None
+        ring.answered_at = datetime.now(timezone.utc)
+    return ring
+
+
 @app.get("/v1/trackers/status", response_model=Tracker)
 def tracker_status_by_name(name: str, authorization: Optional[str] = Header(default=None)) -> Tracker:
     """Busqueda por nombre para que la IA responda '¿donde estan las llaves?'."""

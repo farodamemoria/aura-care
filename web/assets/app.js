@@ -640,6 +640,8 @@ function renderFaroDevices(vitals, devices, trackers) {
         : 'Sin llavero configurado.',
       action: tracker ? () => testTrackerConnection(tracker) : null,
       actionLabel: 'Probar ahora',
+      secondaryAction: tracker ? () => ringTrackerNow(tracker) : null,
+      secondaryLabel: 'Hacer sonar',
       onlineText: 'Cerca',
       offlineText: 'Sin señal',
     },
@@ -663,25 +665,32 @@ function renderFaroDevices(vitals, devices, trackers) {
     detail.className = 'device-meta';
     detail.textContent = item.detail;
     card.append(head, detail);
+    const acciones = [];
     if (item.action) {
+      acciones.push({label: item.actionLabel || 'Probar ahora', handler: item.action, busy: 'Comprobando…'});
+    }
+    if (item.secondaryAction) {
+      acciones.push({label: item.secondaryLabel || 'Hacer sonar', handler: item.secondaryAction, busy: 'Enviando…'});
+    }
+    acciones.forEach(accion => {
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'button-secondary';
       button.style.marginTop = '8px';
-      button.textContent = item.actionLabel || 'Probar ahora';
+      button.textContent = accion.label;
       button.addEventListener('click', async () => {
         button.disabled = true;
         const original = button.textContent;
-        button.textContent = 'Comprobando…';
+        button.textContent = accion.busy;
         try {
-          await item.action();
+          await accion.handler();
         } finally {
           button.disabled = false;
           button.textContent = original;
         }
       });
       card.append(button);
-    }
+    });
     target.append(card);
   });
 }
@@ -690,8 +699,33 @@ function renderFaroDevices(vitals, devices, trackers) {
  * KAN-259: comprueba AHORA el llavero. El portal pide el escaneo, el movil lo hace por BLE
  * y aqui se muestra el resultado.
  */
-async function testTrackerConnection(tracker) {
+async function ringTrackerNow(tracker) {
   try {
+    const ring = await api(`/v1/trackers/${tracker.id}/ring`, {method: 'POST'});
+    toast(`Pidiendo a ${tracker.name} que suene…`, 'info');
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      const current = await api(`/v1/trackers/rings/${ring.id}`);
+      if (current.status === 'played') {
+        toast(`${tracker.name} está sonando.`, 'success');
+        return;
+      }
+      if (current.status === 'unsupported') {
+        toast(current.detail || 'Este llavero no permite sonar a distancia.', 'error');
+        return;
+      }
+      if (current.status === 'expired') {
+        toast('El móvil no ha respondido. Abre Faro en el móvil y reintenta.', 'error');
+        return;
+      }
+    }
+    toast('Sin respuesta del móvil.', 'error');
+  } catch (error) {
+    notify(error);
+  }
+}
+
+async function testTrackerConnection(tracker) {  try {
     const scan = await api(`/v1/trackers/${tracker.id}/scan`, {method: 'POST'});
     toast(`Comprobando ${tracker.name}… acerca el llavero al móvil.`, 'info');
     for (let attempt = 0; attempt < 30; attempt += 1) {
