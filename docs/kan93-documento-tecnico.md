@@ -342,6 +342,23 @@ Constantes del reloj (KAN-247):
 - `POST /v1/health/vitals`: la app Faro publica pulso, oxígeno en sangre y pasos leídos de Health
   Connect (reloj DM56 vía GloryFit Pro).
 - `GET /v1/health/vitals`: devuelve la última medición con su antigüedad y la frase lista para los
+- `POST /v1/health/measure`: pide al móvil una medición de constantes bajo demanda (pulso y oxígeno). Responde con la petición creada y el móvil la recoge en su siguiente ciclo para enviar la medida con `POST /v1/health/vitals`.
+- `GET /v1/health/measure/pending`: el móvil consulta aquí las medidas de constantes pendientes
+  (cada ciclo) y las marca como recogidas.
+- `GET /v1/health/measure/{request_id}`: estado de una petición de medida (pendiente, enviada o
+  caducada) para mostrarlo en el portal.
+- `POST /v1/health/measure/{request_id}/done`: el móvil confirma que ha terminado la medición.
+
+### Llavero BLE (KAN-185/KAN-259)
+
+- `POST /v1/trackers/{tracker_id}/scan`: el portal pide un escaneo inmediato del llavero; responde
+  202 con la petición (caduca a los 90 s).
+- `GET /v1/trackers/scans/pending`: el móvil recoge las peticiones pendientes (servicio en primer
+  plano, funciona con la pantalla apagada).
+- `POST /v1/trackers/scans/{scan_id}/result`: el móvil publica si ha detectado el llavero, la
+  señal (RSSI) y el nombre del dispositivo.
+- `GET /v1/trackers/scans/{scan_id}`: resultado para el portal (éxito, no detectado o caducado).
+
   avisos. Los mensajes de WhatsApp (texto y plantilla `faro_emergency_alert`) añaden
   «Constantes del reloj: pulso N lpm, oxígeno N % (medidas hace X min)».
 
@@ -354,7 +371,7 @@ Autenticación del portal:
 
 - **Stack**: HTML5, CSS y JavaScript **vanilla** (sin framework ni build). PWA instalable mediante
   `web/assets/manifest.webmanifest` (`display: standalone`, idioma `es`) y **service worker**
-  (`web/assets/sw.js`, caché `faro-familia-v77`) con estrategia «red primero, caché de respaldo».
+  (`web/assets/sw.js`, caché `faro-familia-v80`) con estrategia «red primero, caché de respaldo».
 - **Estructura**: `web/index.html` (vistas), `web/assets/app.js` (lógica y llamadas a la API),
   y las hojas `web/assets/app.css` + `events.css` + `people.css` + `care.css` + `patient.css` +
   `family.css` + `agenda.css`.

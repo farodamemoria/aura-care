@@ -31,8 +31,8 @@ def test_portal_document_requires_auth_but_assets_stay_public(
     # KAN-203: el documento del portal ya no es publico (antes KAN-199 lo abria para la TWA).
     monkeypatch.setenv("FARO_PORTAL_PASS", "secreto")
     monkeypatch.setenv("AURA_SESSION_SECRET", "test-session-secret-0123456789abcdef0123456789abcdef")
-    assert client.get("/").status_code == 401
-    assert client.get("/", headers=_basic(password="mal")).status_code == 401
+    assert client.get("/", follow_redirects=False).status_code == 303
+    assert client.get("/", headers=_basic(password="mal"), follow_redirects=False).status_code == 303
     assert client.get("/", headers=_basic()).status_code == 200
     assert client.get("/assets/manifest.webmanifest").status_code == 200
     assert client.get("/assets/app.js").status_code == 200
@@ -44,8 +44,8 @@ def test_lookalike_paths_are_not_public(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("FARO_PORTAL_PASS", "secreto")
-    assert client.get("/assets-private/x").status_code == 401
-    assert client.get("/healthz").status_code == 401
+    assert client.get("/assets-private/x", follow_redirects=False).status_code == 303
+    assert client.get("/healthz", follow_redirects=False).status_code == 303
     assert client.get("/v1/people").status_code == 401
 
 

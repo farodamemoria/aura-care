@@ -26,6 +26,8 @@ def client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
     monkeypatch.setenv("AURA_LOCAL_TOKEN", TOKEN)
     main.repository = main.InMemoryRepository()
     main._camera_hazard_last.clear()
+    main._CAMERA_LAST_SIGNATURE.update({"signature": None, "at": None})
+    main._CAMERA_HAZARD_HISTORY.clear()
     return TestClient(main.app)
 
 

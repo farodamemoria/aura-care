@@ -209,7 +209,7 @@ def test_alerta_sin_gps_incluye_el_domicilio_del_paciente(client: TestClient) ->
     provider.send(contact_model, alert)
     assert payloads, "el proveedor debe enviar el aviso"
     body = json.dumps(payloads[0], ensure_ascii=False)
-    assert "Domicilio del paciente" in body
+    assert "Domicilio:" in body
     assert "Lugar Soutelo" in body
     assert "Casa de Bibiana" not in body
 
@@ -272,7 +272,7 @@ def test_aviso_respeta_datos_autorizados_por_contacto(client: TestClient) -> Non
     lost = main.EmergencyAlertCreate(kind="lost", spoken_message="No sé dónde estoy", explicit_help_request=True)
     full = _alert_payload_for(contacts["full"], lost)
     basic = _alert_payload_for(contacts["basic"], lost)
-    assert "Domicilio del paciente" in full and "Lugar Soutelo" in full
+    assert "Domicilio:" in full and "Lugar Soutelo" in full
     assert "Lugar Soutelo" not in basic
 
     located = main.EmergencyAlertCreate(

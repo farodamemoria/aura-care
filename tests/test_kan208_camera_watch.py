@@ -30,6 +30,8 @@ JPEG_B64 = base64.b64encode(JPEG).decode()
 
 def _reset_eye() -> None:
     main._camera_hazard_last.clear()
+    main._CAMERA_LAST_SIGNATURE.update({"signature": None, "at": None})
+    main._CAMERA_HAZARD_HISTORY.clear()
     main._LAST_CAMERA_FRAME["at"] = None
     with main._camera_eye_lock:
         main._camera_eye.update({

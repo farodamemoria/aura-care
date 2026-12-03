@@ -51,15 +51,17 @@ def api(portal: TestClient) -> TestClient:
     return TestClient(main.app, base_url=API_HOST)
 
 
-def test_portal_without_credentials_returns_401_and_challenges(portal: TestClient) -> None:
-    response = portal.get("/")
-    assert response.status_code == 401
-    assert response.headers["www-authenticate"].startswith("Basic ")
+def test_portal_without_credentials_redirects_to_login(portal: TestClient) -> None:
+    response = portal.get("/", follow_redirects=False)
+    assert response.status_code == 303
+    assert response.headers["location"] == "/login"
     assert "no-store" in response.headers.get("cache-control", "")
 
 
-def test_portal_with_wrong_password_stays_401(portal: TestClient) -> None:
-    assert portal.get("/", headers=_basic(password="otra")).status_code == 401
+def test_portal_with_wrong_password_redirects_to_login(portal: TestClient) -> None:
+    response = portal.get("/", headers=_basic(password="otra"), follow_redirects=False)
+    assert response.status_code == 303
+    assert response.headers["location"] == "/login"
 
 
 def test_portal_with_master_password_returns_200(portal: TestClient) -> None:
@@ -126,9 +128,10 @@ def test_public_infrastructure_paths_stay_public_on_both_hosts(portal: TestClien
 
 
 def test_lookalike_paths_are_protected(portal: TestClient) -> None:
-    assert portal.get("/assets-private/app.js").status_code == 401
-    assert portal.get("/downloadx/faro.apk").status_code == 401
-    assert portal.get("/.well-knownx/assetlinks.json").status_code == 401
+    for path in ("/assets-private/app.js", "/downloadx/faro.apk", "/.well-knownx/assetlinks.json"):
+        response = portal.get(path, follow_redirects=False)
+        assert response.status_code == 303, path
+        assert response.headers["location"] == "/login", path
 
 def test_service_worker_never_caches_document_or_data() -> None:
     """KAN-203: el service worker no puede guardar el portal ni /v1/* en el navegador."""

@@ -132,7 +132,7 @@ def test_real_cough_wav_alert_has_type_description_and_location(
     assert alert.location_source == "last_known"
 
     message = main.build_alert_message(alert)
-    assert "Tipo: tos" in message
+    assert "Qué ha pasado" in message
     assert "posible tos" in message
     assert "maps.google.com" in message
 

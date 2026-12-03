@@ -119,7 +119,7 @@ def test_puerta_de_dispositivos_redisenada_en_html() -> None:
     section = html[section_start : html.index("</section>", section_start)]
     assert "Dispositivos y servicios" in section
     assert 'id="device-summary"' in section
-    assert 'id="devices"' in section
+    assert 'id="faro-devices"' in section
     assert 'id="device-pair"' in section
     assert 'id="devices-refresh"' in section
     assert 'id="pair-dialog"' in html
@@ -130,7 +130,7 @@ def test_js_agrupa_por_dispositivo_y_expone_acciones() -> None:
     js = (ROOT / "web" / "assets" / "app.js").read_text(encoding="utf-8")
     for marker in (
         "function renderDevices(inventory, liveViews, trackers)",
-        "deviceSection('Dispositivos'",
+        "deviceSection('Canales y servicios'",
         "deviceSection('Accesos autorizados'",
         "deviceSection('Privacidad y consentimiento'",
         "deviceSection('Transmisiones'",

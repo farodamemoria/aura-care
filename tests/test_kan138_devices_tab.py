@@ -23,7 +23,7 @@ def test_el_contenedor_de_dispositivos_vive_en_la_pestana() -> None:
     html = _html()
     section_start = html.index('id="devices-view"')
     section = html[section_start : html.index("</section>", section_start)]
-    assert 'id="devices"' in section
+    assert 'id="faro-devices"' in section
     assert "Dispositivos y servicios" in section
 
 

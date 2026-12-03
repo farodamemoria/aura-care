@@ -3054,7 +3054,9 @@ def build_portal_password_app(application: FastAPI) -> FastAPI:
             return response
         if request.url.path.startswith("/v1/"):
             return Response(status_code=401, headers={"Cache-Control": "no-store"})
-        return RedirectResponse(url="/login", status_code=303)
+        return RedirectResponse(
+            url="/login", status_code=303, headers={"Cache-Control": "no-store"}
+        )
 
     return application
 
