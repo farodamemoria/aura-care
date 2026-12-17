@@ -8270,21 +8270,21 @@ class TrackerRing(BaseModel):
 
 _tracker_rings: dict[str, TrackerRing] = {}
 _tracker_rings_lock = Lock()
-TRACKER_RING_TTL_SECONDS = 120
+# KAN-266: el P27 solo anuncia a ratos; la peticion de sonido espera hasta 15 min a que aparezca.
+TRACKER_RING_TTL_SECONDS = 900
+TRACKER_RING_RETENTION_SECONDS = 3600
 
 
 def _prune_tracker_rings() -> None:
     current = now()
     with _tracker_rings_lock:
-        expired = [
-            ring_id
-            for ring_id, ring in _tracker_rings.items()
-            if (current - ring.requested_at).total_seconds() > TRACKER_RING_TTL_SECONDS
-        ]
-        for ring_id in expired:
-            ring = _tracker_rings.pop(ring_id, None)
-            if ring is not None and ring.status == "pending":
+        for ring_id, ring in list(_tracker_rings.items()):
+            age = (current - ring.requested_at).total_seconds()
+            if ring.status == "pending" and age > TRACKER_RING_TTL_SECONDS:
+                # Se marca como vencida pero se conserva para que el portal pueda consultarla.
                 ring.status = "expired"
+            if age > TRACKER_RING_RETENTION_SECONDS:
+                _tracker_rings.pop(ring_id, None)
 
 
 @app.post("/v1/trackers/{tracker_id}/ring", response_model=TrackerRing, status_code=202)

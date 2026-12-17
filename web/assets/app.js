@@ -1813,6 +1813,23 @@ function trackerCard(trackers) {
       }
     };
     actions.append(button);
+    // KAN-266: boton para hacer sonar el llavero desde la tarjeta visible de Dispositivos.
+    const ringButton = document.createElement('button');
+    ringButton.type = 'button';
+    ringButton.className = 'button-secondary';
+    ringButton.textContent = 'Hacer sonar';
+    ringButton.onclick = async () => {
+      ringButton.disabled = true;
+      const original = ringButton.textContent;
+      ringButton.textContent = 'Enviando\u2026';
+      try {
+        await ringTrackerNow(tracker);
+      } finally {
+        ringButton.disabled = false;
+        ringButton.textContent = original;
+      }
+    };
+    actions.append(ringButton);
     card.append(actions);
   }
   return card;
