@@ -1631,6 +1631,10 @@ class InMemoryRepository:
         self.event_db.execute("CREATE INDEX IF NOT EXISTS idx_events_occurred_at ON events(occurred_at DESC)")
         self.event_db.execute("CREATE INDEX IF NOT EXISTS idx_events_kind ON events(kind, occurred_at DESC)")
         self.event_db.execute("CREATE TABLE IF NOT EXISTS configuration (key TEXT PRIMARY KEY, value_json TEXT NOT NULL)")
+        self.event_db.execute("""CREATE TABLE IF NOT EXISTS emergency_alerts (
+            id TEXT PRIMARY KEY, created_at TEXT NOT NULL, payload_json TEXT NOT NULL
+        )""")
+        self._load_emergency_alerts()
         self._load_trackers()
         self.event_db.execute("""CREATE TABLE IF NOT EXISTS pairing_invites (
             code_hash TEXT PRIMARY KEY, role TEXT NOT NULL, care_circle_id TEXT NOT NULL,
@@ -1885,6 +1889,27 @@ class InMemoryRepository:
             return review_cipher().decrypt(path.read_bytes())
         except Exception:  # noqa: BLE001 - una evidencia ilegible se trata como ausente
             return None
+
+    def save_emergency_alert(self, alert: "EmergencyAlert") -> None:
+        """KAN-226: guarda la alerta en SQLite para que sobreviva a los reinicios."""
+        self.emergency_alerts[alert.id] = alert
+        self.event_db.execute(
+            "INSERT OR REPLACE INTO emergency_alerts(id, created_at, payload_json) VALUES(?,?,?)",
+            (str(alert.id), alert.created_at.isoformat(), alert.model_dump_json()),
+        )
+        self.event_db.commit()
+
+    def _load_emergency_alerts(self) -> None:
+        try:
+            rows = self.event_db.execute("SELECT payload_json FROM emergency_alerts").fetchall()
+        except sqlite3.Error:
+            return
+        for row in rows:
+            try:
+                alert = EmergencyAlert.model_validate_json(row[0])
+            except Exception:
+                continue
+            self.emergency_alerts[alert.id] = alert
 
     def save_alert_image(self, alert_id: UUID, image: bytes) -> None:
         path = self.alert_images_dir / f"{alert_id}.jpg"
@@ -4722,7 +4747,7 @@ def create_emergency_alert(request: EmergencyAlertSubmission, authorization: Opt
     if not deliveries:
         delivery_status, message_id = "failed", None
         draft = draft.model_copy(update={"delivery_status": delivery_status})
-        repository.emergency_alerts[draft.id] = draft
+        repository.save_emergency_alert(draft)
         raise HTTPException(status_code=502, detail="The family alert could not be delivered")
     message_id = next((delivery.message_id for _, delivery in deliveries if delivery.message_id), None)
     delivery_status = "sent" if message_id else "test_mode"
@@ -4730,7 +4755,7 @@ def create_emergency_alert(request: EmergencyAlertSubmission, authorization: Opt
         statuses = [delivery.photo_status for _, delivery in deliveries]
         photo_status = "sent" if "sent" in statuses else statuses[0]
     alert = draft.model_copy(update={"delivery_status": delivery_status, "provider_message_id": message_id})
-    repository.emergency_alerts[alert.id] = alert
+    repository.save_emergency_alert(alert)
     if image is not None:
         repository.save_alert_image(alert.id, image)
     repository.add_event(EventCreate(
@@ -9829,7 +9854,7 @@ def dispatch_acoustic_escalation(escalation: dict) -> dict:
     message_id = next((delivery.message_id for _, delivery in deliveries if delivery.message_id), None)
     delivery_status = "sent" if message_id else ("test_mode" if deliveries else "failed")
     alert = draft.model_copy(update={"delivery_status": delivery_status, "provider_message_id": message_id})
-    repository.emergency_alerts[alert.id] = alert
+    repository.save_emergency_alert(alert)
     result.update({
         "status": delivery_status,
         "alert_id": str(alert.id),
